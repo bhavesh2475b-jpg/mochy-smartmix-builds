@@ -41,7 +41,7 @@ index a3b32b4..c16c847 100644
      private val ear = engine?.listen(SampleRate)
      // the last FrameSize samples, written round and round; read oldest-first for each frame
 diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt
-index 56ef3d1..9123e7b 100644
+index 56ef3d1..6765d41 100644
 --- a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt
 +++ b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt
 @@ -43,6 +43,8 @@ class CrossmixAnalysisRepository(
@@ -53,8 +53,31 @@ index 56ef3d1..9123e7b 100644
      private val inFlight = ConcurrentHashMap<String, Pending>()
      private val failures = ConcurrentHashMap<String, String>()
      // reading the weights takes a moment, so it waits for the first song that needs them
-@@ -88,12 +90,14 @@ class CrossmixAnalysisRepository(
+@@ -76,6 +78,19 @@ class CrossmixAnalysisRepository(
+             runnable.run()
+         }, "mixit-analysis").apply { isDaemon = true }
+     }.apply { allowCoreThreadTimeOut(true) }.asCoroutineDispatcher()
++    // Dedicated pool for fast Smart Mix playlist scans so playback & Transition Editor stay responsive
++    private val playlistDispatcher = ThreadPoolExecutor(
++        3,
++        3,
++        30L,
++        TimeUnit.SECONDS,
++        LinkedBlockingQueue(),
++    ) { runnable ->
++        Thread({
++            android.os.Process.setThreadPriority(EditorPriority)
++            runnable.run()
++        }, "mixit-playlist-scan").apply { isDaemon = true }
++    }.apply { allowCoreThreadTimeOut(true) }.asCoroutineDispatcher()
+     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+     private val editorsWaitingOnQuiet = AtomicInteger(0)
+ 
+@@ -86,14 +101,17 @@ class CrossmixAnalysisRepository(
+         scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+         dispatcher.close()
          editorDispatcher.close()
++        playlistDispatcher.close()
          memory.evictAll()
          bpmCache.evictAll()
 +        mixMetaCache.evictAll()
@@ -68,7 +91,7 @@ index 56ef3d1..9123e7b 100644
          failures.clear()
      }
  
-@@ -101,6 +105,7 @@ class CrossmixAnalysisRepository(
+@@ -101,6 +119,7 @@ class CrossmixAnalysisRepository(
      fun forgetHeard() {
          memory.evictAll()
          bpmCache.evictAll()
@@ -76,15 +99,100 @@ index 56ef3d1..9123e7b 100644
          failures.clear()
      }
  
-@@ -190,6 +195,7 @@ class CrossmixAnalysisRepository(
-             if (memory.get(mediaId)?.complete == true && !analysis.complete) return
+@@ -182,17 +201,89 @@ class CrossmixAnalysisRepository(
+         return result
+     }
+ 
++    /**
++     * Fast Smart Mix playlist scan: decodes up to [maxMs] (default 60s) on a dedicated parallel pool
++     * to extract BPM, Camelot key, and energy quickly without waiting for entire 4–10 minute tracks.
++     * Short scans leave complete=false so the Transition Editor still upgrades tracks to full-length on demand.
++     */
++    suspend fun analyzeForPlaylist(
++        item: MediaItem,
++        maxMs: Long = PlaylistScanMs,
++    ): TrackAnalysis? {
++        val uri = item.localConfiguration?.uri ?: return null
++        val mediaId = item.mediaId.ifBlank { uri.toString() }
++        val cacheKey = item.localConfiguration?.customCacheKey?.takeIf { it.isNotBlank() } ?: mediaId
++        val activeEngineKey = engineKey()
++        memory.get(mediaId)?.takeIf {
++            it.heardBy == activeEngineKey && (it.complete || it.toMixMeta(activeEngineKey).isAnalyzed)
++        }?.let { return it }
++
++        val key = "$mediaId|playlist|$activeEngineKey"
++        val pending = inFlight.getOrPut(key) {
++            val partial = MutableStateFlow<TrackAnalysis?>(null)
++            val job = scope.async(playlistDispatcher, start = CoroutineStart.LAZY) {
++                val progress = Progress()
++                val timeoutMs = PlaylistTimeoutMs + if (engine() == null) 0L else PlaylistPackExtraMs
++                try {
++                    val cached = read(mediaId)?.takeIf { it.complete || it.toMixMeta(activeEngineKey).isAnalyzed }
++                    if (cached != null) {
++                        memory.put(mediaId, cached)
++                        bpmCache.put(mediaId, reliableBpmOf(cached) ?: NoBpm)
++                        mixMetaCache.put(mediaId, cached.toMixMeta(activeEngineKey))
++                        failures.remove(mediaId)
++                        return@async cached
++                    }
++                    val analysis = withTimeoutOrNull(timeoutMs) {
++                        newAnalyzer().use { decodeAndAnalyze(it, uri, cacheKey, wholeTrack = false, progress, partial, maxLimitMs = maxMs) }
++                    }
++                    if (analysis == null) {
++                        failures[mediaId] = "timed out after ${timeoutMs / 1_000} s (${progress.decodedUs / 1_000_000} s decoded)"
++                        return@async null
++                    }
++                    failures.remove(mediaId)
++                    android.util.Log.i(
++                        "Crossmix",
++                        "playlist-scan $mediaId: ${analysis.analyzedMs / 1_000} s in " +
++                            "${(System.currentTimeMillis() - progress.startedAt) / 1_000} s, " +
++                            "bpm=${analysis.bpm}, key=${analysis.key}, heardBy=${analysis.heardBy.ifEmpty { "mochy" }}",
++                    )
++                    keep(mediaId, analysis)
++                    analysis
++                } catch (error: Throwable) {
++                    if (error is kotlinx.coroutines.CancellationException) throw error
++                    failures[mediaId] = error.message ?: error.javaClass.simpleName
++                    null
++                } finally {
++                    inFlight.remove(key)
++                }
++            }
++            Pending(job, forEditor = true, partial = partial)
++        }
++        pending.job.start()
++        return pending.job.await()
++    }
++
+     /** keeps an analysis made elsewhere from the same song (the audio analysis sheet reads it whole too) */
+     fun keep(mediaId: String, analysis: TrackAnalysis) {
+         // a song read before the listener changed is still worth its file, but it isn't what this one hears
+         if (analysis.askedOf == engineKey()) {
+-            // a whole-track result answers head requests too; never overwrite it with less
+-            if (memory.get(mediaId)?.complete == true && !analysis.complete) return
++            // a whole-track or longer result answers shorter requests too; never overwrite it with less
++            val inMem = memory.get(mediaId)
++            if (inMem != null && ((inMem.complete && !analysis.complete) || inMem.analyzedMs > analysis.analyzedMs + 5_000L)) {
++                return
++            }
              memory.put(mediaId, analysis)
              bpmCache.put(mediaId, reliableBpmOf(analysis) ?: NoBpm)
 +            mixMetaCache.put(mediaId, analysis.toMixMeta(engineKey()))
          }
          // when the pack missed a song, the built-in answer never replaces a fuller one it already has on disk
-         if (analysis.complete || analysis.heardBy == engineKey()) write(mediaId, analysis)
-@@ -210,6 +216,7 @@ class CrossmixAnalysisRepository(
+-        if (analysis.complete || analysis.heardBy == engineKey()) write(mediaId, analysis)
++        if (analysis.complete || analysis.heardBy == engineKey()) {
++            val target = cacheFile(mediaId, analysis.heardBy)
++            if (!analysis.complete && target.exists() && readAnalyzedMsHeader(target) >= analysis.analyzedMs) {
++                return
++            }
++            write(mediaId, analysis)
++        }
+     }
+ 
+     private fun liftQuietThread(waiting: Boolean) {
+@@ -210,6 +301,7 @@ class CrossmixAnalysisRepository(
          memory.get(mediaId) ?: read(mediaId)?.also {
              memory.put(mediaId, it)
              bpmCache.put(mediaId, reliableBpmOf(it) ?: NoBpm)
@@ -92,7 +200,7 @@ index 56ef3d1..9123e7b 100644
          }
  
      /** lightweight BPM lookup for playlist rows: avoids deserializing waveform/energy arrays or thrashing the 16-entry analysis cache */
-@@ -225,6 +232,23 @@ class CrossmixAnalysisRepository(
+@@ -225,6 +317,23 @@ class CrossmixAnalysisRepository(
          return bpm
      }
  
@@ -116,7 +224,7 @@ index 56ef3d1..9123e7b 100644
      private fun reliableBpmOf(analysis: TrackAnalysis): Int? =
          analysis.takeIf { it.isBeatReliable }?.bpm?.takeIf { it.isFinite() }?.roundToInt()
  
-@@ -242,6 +266,59 @@ class CrossmixAnalysisRepository(
+@@ -242,6 +351,59 @@ class CrossmixAnalysisRepository(
          }
      }.getOrNull()
  
@@ -176,6 +284,59 @@ index 56ef3d1..9123e7b 100644
      /** why the last analysis of mediaId came back empty, if it did */
      fun lastFailure(mediaId: String): String? = failures[mediaId]
  
+@@ -261,6 +423,13 @@ class CrossmixAnalysisRepository(
+     private fun usable(analysis: TrackAnalysis?, wholeTrack: Boolean): TrackAnalysis? =
+         analysis?.takeIf { !wholeTrack || it.complete }
+ 
++    private fun readAnalyzedMsHeader(file: File): Long = runCatching {
++        DataInputStream(BufferedInputStream(file.inputStream(), 16)).use { input ->
++            if (input.readInt() != CacheVersion) return 0L
++            input.readLong()
++        }
++    }.getOrDefault(0L)
++
+     private suspend fun decodeAndAnalyze(
+         analyzer: StreamingTrackAnalyzer,
+         uri: Uri,
+@@ -268,8 +437,9 @@ class CrossmixAnalysisRepository(
+         wholeTrack: Boolean,
+         progress: Progress,
+         partial: MutableStateFlow<TrackAnalysis?>,
++        maxLimitMs: Long? = null,
+     ): TrackAnalysis {
+-        val limitUs = if (wholeTrack) MaxTrackMs * 1_000L else HeadMs * 1_000L
++        val limitUs = (maxLimitMs ?: if (wholeTrack) MaxTrackMs else HeadMs) * 1_000L
+         val downmix = Downmix(analyzer)
+         var totalMs = 0L
+         val outcome = StreamPcmDecoder.decode(
+@@ -293,7 +463,7 @@ class CrossmixAnalysisRepository(
+         if (wholeTrack && !complete) {
+             error("stream ended at ${lastPresentationUs / 1_000_000} s of ${durationUs / 1_000_000} s")
+         }
+-        return analyzer.finish(complete = wholeTrack && complete)
++        return analyzer.finish(complete = complete && (wholeTrack || wholeStream))
+             ?: error("only ${lastPresentationUs / 1_000_000} s of audio came through")
+     }
+ 
+@@ -415,6 +585,8 @@ class CrossmixAnalysisRepository(
+         val HexChars = "0123456789abcdef".toCharArray()
+         /** the next song: two minutes of possible entry points plus room for the blend after one */
+         const val HeadMs = 150_000L
++        /** Smart Mix playlist scan: 60s is fast to download & analyze while yielding accurate BPM, key, and energy */
++        const val PlaylistScanMs = 60_000L
+         const val MaxTrackMs = 15 * 60_000L
+         // nice 4: under the ui and audio threads, but out of the background group, so it runs on the big cores
+         const val EditorPriority = 4
+@@ -423,6 +595,9 @@ class CrossmixAnalysisRepository(
+         const val HeadTimeoutMs = 90_000L
+         // a long song over a slow connection can take minutes to come down whole
+         const val EditorTimeoutMs = 4 * 60_000L
++        // fast per-track cap for playlist batch scans so one bad stream never stalls the whole queue
++        const val PlaylistTimeoutMs = 35_000L
++        const val PlaylistPackExtraMs = 45_000L
+         // a pack's bigger models run after the song is read, on the same quiet thread
+         const val PackExtraMs = 4 * 60_000L
+         const val PreviewEveryMs = 700L
 diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/KeyFinder.kt b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/KeyFinder.kt
 index 8c94143..b488e1c 100644
 --- a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/KeyFinder.kt
@@ -218,10 +379,22 @@ index 8c94143..b488e1c 100644
      fun camelotDistance(a: String?, b: String?): Int? {
          val ca = camelot(a) ?: return null
 diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt b/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt
-index 1cfad31..b4662b1 100644
+index 1cfad31..582a701 100644
 --- a/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt
 +++ b/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt
-@@ -769,6 +769,9 @@ class MusicService :
+@@ -763,12 +763,21 @@ class MusicService :
+     ): com.mochyy.mochymusic.crossmix.TrackAnalysis? =
+         crossmixAnalysisRepository.analyze(item, wholeTrack = true, forEditor = true, onPartial = onPartial)
+ 
++    suspend fun analyzeTrackForPlaylistMix(item: MediaItem): com.mochyy.mochymusic.crossmix.TrackAnalysis? =
++        crossmixAnalysisRepository.analyzeForPlaylist(item)
++
++    fun lastCrossmixFailure(mediaId: String): String? =
++        crossmixAnalysisRepository.lastFailure(mediaId)
++
+     fun cachedTrackAnalysis(mediaId: String): com.mochyy.mochymusic.crossmix.TrackAnalysis? =
+         crossmixAnalysisRepository.cachedFromDisk(mediaId)
+ 
      fun cachedTrackBpm(mediaId: String): Int? =
          crossmixAnalysisRepository.cachedReliableBpm(mediaId)
  
@@ -232,10 +405,23 @@ index 1cfad31..b4662b1 100644
          val stored = runCatching { database.lyrics(item.mediaId).first() }.getOrNull()?.takeIf { it.stillStands() }
          if (stored != null) return@withContext stored.lyrics.takeUnless { it == LyricsEntity.LYRICS_NOT_FOUND }
 diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt b/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt
-index 4588bb3..65fc86e 100644
+index 4588bb3..fba075a 100644
 --- a/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt
 +++ b/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt
-@@ -540,6 +540,9 @@ class PlayerConnection(
+@@ -531,6 +531,12 @@ class PlayerConnection(
+     ): com.mochyy.mochymusic.crossmix.TrackAnalysis? =
+         service.analyzeTrackForMixIt(item, onPartial)
+ 
++    suspend fun analyzeTrackForPlaylistMix(item: MediaItem): com.mochyy.mochymusic.crossmix.TrackAnalysis? =
++        service.analyzeTrackForPlaylistMix(item)
++
++    fun lastCrossmixFailure(mediaId: String): String? =
++        service.lastCrossmixFailure(mediaId)
++
+     /** changes when another crossmix engine takes over, so the editor hears its songs again */
+     val crossmixEngineKey get() = service.crossmixEngineKey
+ 
+@@ -540,6 +546,9 @@ class PlayerConnection(
      fun cachedTrackBpm(mediaId: String): Int? =
          service.cachedTrackBpm(mediaId)
  
@@ -426,14 +612,15 @@ index 7a1a622..c4b9853 100644
                  verticalAlignment = Alignment.CenterVertically,
                  modifier = Modifier
 diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt b/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt
-index 1261d36..f226cda 100644
+index 1261d36..a4cb1a1 100644
 --- a/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt
 +++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt
-@@ -104,12 +104,20 @@ import com.mochyy.mochymusic.constants.PlaylistSongSortType
+@@ -104,14 +104,31 @@ import com.mochyy.mochymusic.constants.PlaylistSongSortType
  import com.mochyy.mochymusic.constants.PlaylistSongSortTypeKey
  import com.mochyy.mochymusic.constants.PlaylistSortType
  import com.mochyy.mochymusic.constants.ProfilePicUriKey
 +import com.mochyy.mochymusic.crossmix.TrackMixMeta
++import com.mochyy.mochymusic.crossmix.toMixMeta
  import com.mochyy.mochymusic.mixit.MixItFallbackMode
 +import com.mochyy.mochymusic.mixit.MixItSmartReorder
  import com.mochyy.mochymusic.ui.mixit.MixItActiveBanner
@@ -446,11 +633,21 @@ index 1261d36..f226cda 100644
 +import androidx.compose.runtime.DisposableEffect
 +import androidx.compose.runtime.mutableIntStateOf
 +import androidx.compose.runtime.mutableStateMapOf
++import kotlinx.coroutines.CancellationException
 +import kotlinx.coroutines.Job
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.coroutineScope as suspendedScope
  import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
  import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import java.util.concurrent.atomic.AtomicInteger
  import kotlin.math.roundToInt
-@@ -297,6 +305,136 @@ fun LocalPlaylistScreen(
+ import com.mochyy.mochymusic.db.entities.PlaylistEvent
+ import com.mochyy.mochymusic.extensions.move
+@@ -297,6 +314,250 @@ fun LocalPlaylistScreen(
          isMixItMode = true
      }
  
@@ -461,7 +658,8 @@ index 1261d36..f226cda 100644
 +    var analysisJob by remember { mutableStateOf<Job?>(null) }
 +
 +    // Load cached BPM/Camelot/energy summaries for the active engine (Mochy built-in or Deep Mix pack)
-+    LaunchedEffect(isMixItMode, songs, crossmixEngineKey) {
++    val songIdsKey = remember(songs) { songs.map { it.song.id } }
++    LaunchedEffect(isMixItMode, songIdsKey, crossmixEngineKey) {
 +        if (!isMixItMode) return@LaunchedEffect
 +        val loaded = withContext(Dispatchers.IO) {
 +            songs.associate { ps ->
@@ -486,38 +684,151 @@ index 1261d36..f226cda 100644
 +        analysisProgress = PlaylistAnalysisProgress()
 +    }
 +
-+    fun startPlaylistAnalysis(engineName: String) {
++    fun startPlaylistAnalysis(expectedEngineId: String, engineName: String) {
 +        if (analysisJob?.isActive == true) return
 +        val targets = songs.filter { mixMetaMap[it.song.id]?.isAnalyzed != true }
 +        if (targets.isEmpty()) return
-+        analysisProgress = PlaylistAnalysisProgress(running = true, done = 0, total = targets.size)
++
++        analysisProgress = PlaylistAnalysisProgress(
++            running = true,
++            done = 0,
++            total = targets.size,
++            switchingEngine = expectedEngineId.isNotBlank() && !crossmixEngineKey.startsWith("$expectedEngineId@"),
++        )
 +        analysisJob = coroutineScope.launch {
-+            var done = 0
 +            var succeeded = 0
++            var failed = 0
++            val lastErrorRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
++            var cancelled = false
 +            try {
-+                for (ps in targets) {
-+                    val result = runCatching {
-+                        playerConnection.analyzeTrackForMixIt(ps.song.toMediaItem())
-+                    }.getOrNull()
-+                    if (result != null) {
-+                        val meta = withContext(Dispatchers.IO) {
-+                            playerConnection.cachedTrackMixMeta(ps.song.id)
-+                        }
-+                        if (meta != null) mixMetaMap[ps.song.id] = meta
-+                        succeeded++
++                // Ensure MusicService finished switching to the selected Crossmix/Deep Mix engine before scanning
++                val matchesEngine: (String) -> Boolean = { key ->
++                    if (expectedEngineId.isBlank()) key.isBlank() else key.startsWith("$expectedEngineId@")
++                }
++                if (!matchesEngine(playerConnection.crossmixEngineKey.value)) {
++                    analysisProgress = analysisProgress.copy(switchingEngine = true)
++                    withTimeoutOrNull(4_000L) {
++                        playerConnection.crossmixEngineKey.first(matchesEngine)
 +                    }
-+                    done++
-+                    analysisProgress = PlaylistAnalysisProgress(running = true, done = done, total = targets.size)
++                    analysisProgress = analysisProgress.copy(switchingEngine = false)
++                    val refreshed = withContext(Dispatchers.IO) {
++                        songs.associate { ps -> ps.song.id to playerConnection.cachedTrackMixMeta(ps.song.id) }
++                    }
++                    mixMetaMap.clear()
++                    refreshed.forEach { (id, meta) -> if (meta != null) mixMetaMap[id] = meta }
 +                    analysisRevision++
 +                }
-+                if (succeeded > 0) {
-+                    com.mochyy.mochymusic.ui.component.TopToaster.show(
-+                        text = context.getString(R.string.mixit_smart_analyzed_toast, succeeded, engineName),
-+                        iconRes = R.drawable.sparks,
++
++                val pendingTargets = songs.filter { mixMetaMap[it.song.id]?.isAnalyzed != true }
++                if (pendingTargets.isEmpty()) {
++                    analysisProgress = PlaylistAnalysisProgress()
++                    return@launch
++                }
++
++                val total = pendingTargets.size
++                val doneCount = AtomicInteger(0)
++                val okCount = AtomicInteger(0)
++                val failCount = AtomicInteger(0)
++                val concurrency = if (expectedEngineId.isBlank()) 3 else 2
++                val gate = Semaphore(concurrency)
++                val activeEngineKey = playerConnection.crossmixEngineKey.value
++
++                analysisProgress = PlaylistAnalysisProgress(running = true, done = 0, total = total)
++                suspendedScope {
++                    pendingTargets.map { ps ->
++                        async {
++                            gate.withPermit {
++                                val title = ps.song.song.title
++                                withContext(Dispatchers.Main.immediate) {
++                                    analysisProgress = analysisProgress.copy(
++                                        running = true,
++                                        done = doneCount.get(),
++                                        total = total,
++                                        succeeded = okCount.get(),
++                                        failed = failCount.get(),
++                                        activeTitle = title,
++                                        switchingEngine = false,
++                                        lastError = lastErrorRef.get(),
++                                    )
++                                }
++                                val result = try {
++                                    playerConnection.analyzeTrackForPlaylistMix(ps.song.toMediaItem())
++                                } catch (e: CancellationException) {
++                                    throw e
++                                } catch (e: Throwable) {
++                                    lastErrorRef.set(e.message ?: e.javaClass.simpleName)
++                                    null
++                                }
++                                val doneNow = doneCount.incrementAndGet()
++                                if (result != null) {
++                                    val meta = result.toMixMeta(result.heardBy.ifEmpty { activeEngineKey })
++                                    withContext(Dispatchers.Main.immediate) {
++                                        mixMetaMap[ps.song.id] = meta
++                                        analysisRevision++
++                                        okCount.incrementAndGet()
++                                        analysisProgress = analysisProgress.copy(
++                                            running = true,
++                                            done = doneNow,
++                                            total = total,
++                                            succeeded = okCount.get(),
++                                            failed = failCount.get(),
++                                            activeTitle = title,
++                                            lastError = lastErrorRef.get(),
++                                        )
++                                    }
++                                } else {
++                                    val reason = playerConnection.lastCrossmixFailure(ps.song.id)
++                                    if (!reason.isNullOrBlank()) lastErrorRef.set(reason)
++                                    withContext(Dispatchers.Main.immediate) {
++                                        failCount.incrementAndGet()
++                                        analysisProgress = analysisProgress.copy(
++                                            running = true,
++                                            done = doneNow,
++                                            total = total,
++                                            succeeded = okCount.get(),
++                                            failed = failCount.get(),
++                                            activeTitle = title,
++                                            lastError = lastErrorRef.get(),
++                                        )
++                                    }
++                                }
++                            }
++                        }
++                    }.awaitAll()
++                }
++                succeeded = okCount.get()
++                failed = failCount.get()
++                val lastError = lastErrorRef.get()
++                val toastText = when {
++                    failed > 0 && succeeded > 0 ->
++                        context.getString(R.string.mixit_smart_analyzed_with_fails, succeeded, failed, engineName)
++                    succeeded > 0 ->
++                        context.getString(R.string.mixit_smart_analyzed_toast, succeeded, engineName)
++                    !lastError.isNullOrBlank() ->
++                        context.getString(R.string.mixit_smart_analysis_failed, failed, lastError)
++                    else ->
++                        context.getString(R.string.mixit_smart_analysis_failed_count, failed)
++                }
++                com.mochyy.mochymusic.ui.component.TopToaster.show(
++                    text = toastText,
++                    iconRes = R.drawable.sparks,
++                )
++            } catch (e: CancellationException) {
++                cancelled = true
++                throw e
++            } finally {
++                analysisProgress = if (cancelled || failed == 0) {
++                    PlaylistAnalysisProgress()
++                } else {
++                    PlaylistAnalysisProgress(
++                        running = false,
++                        done = succeeded + failed,
++                        total = succeeded + failed,
++                        succeeded = succeeded,
++                        failed = failed,
++                        lastError = lastErrorRef.get(),
 +                    )
 +                }
-+            } finally {
-+                analysisProgress = PlaylistAnalysisProgress()
 +                analysisJob = null
 +            }
 +        }
@@ -587,7 +898,7 @@ index 1261d36..f226cda 100644
      if (isSearching) {
          BackHandler {
              isSearching = false
-@@ -631,6 +769,8 @@ fun LocalPlaylistScreen(
+@@ -631,6 +892,8 @@ fun LocalPlaylistScreen(
              )
              isMixItMode -> PlaylistModeBar.MixIt(
                  customCount = activeCustomCount,
@@ -596,7 +907,7 @@ index 1261d36..f226cda 100644
                  onOptions = {
                      menuState.showMixItPlaylistOptions(
                          mixItEnabled = mixItEnabled,
-@@ -648,6 +788,7 @@ fun LocalPlaylistScreen(
+@@ -648,6 +911,7 @@ fun LocalPlaylistScreen(
                              viewModel.clearAllTransitions()
                              playerConnection.notifyMixItChanged(viewModel.playlistId)
                          },
@@ -604,7 +915,7 @@ index 1261d36..f226cda 100644
                      )
                  },
                  onDone = { isMixItMode = false },
-@@ -766,14 +907,8 @@ fun LocalPlaylistScreen(
+@@ -766,14 +1030,8 @@ fun LocalPlaylistScreen(
              ) {
                  val currentItem by rememberUpdatedState(song)
                  val nextSong = if (isMixItMode && index < displayedSongs.lastIndex) displayedSongs[index + 1] else null
@@ -621,7 +932,7 @@ index 1261d36..f226cda 100644
  
                  fun deleteFromPlaylist() {
                      val browseId = playlist?.playlist?.browseId
-@@ -833,7 +968,13 @@ fun LocalPlaylistScreen(
+@@ -833,7 +1091,13 @@ fun LocalPlaylistScreen(
                      val baseSubtitle = remember(song.song.artists, song.song.song.duration) {
                          "${song.song.artists.joinToString { it.name }} • ${makeTimeString(song.song.song.duration * 1000L)}"
                      }
@@ -636,7 +947,7 @@ index 1261d36..f226cda 100644
                      PlaylistTrackRow(
                          thumbnailUrl = song.song.song.thumbnailUrl,
                          songId = song.song.id,
-@@ -936,6 +1077,8 @@ fun LocalPlaylistScreen(
+@@ -936,6 +1200,8 @@ fun LocalPlaylistScreen(
                          MixItTransitionConnectorRow(
                              transition = existing,
                              fallbackLabel = fallbackLabel,
@@ -677,10 +988,10 @@ index 2c903c3..bd01a2c 100644
      val imported =
          database
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index b9a7c66..043ea95 100644
+index b9a7c66..70be848 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -517,5 +517,43 @@
+@@ -517,5 +517,49 @@
      <string name="mixit_clear_all">Reset all %1$d custom transitions</string>
      <string name="mixit_clear_all_confirm">Tap again to reset all %1$d custom transitions</string>
      <string name="mixit_need_two_songs">Add at least 2 songs to customize transitions</string>
@@ -721,6 +1032,12 @@ index b9a7c66..043ea95 100644
 +    <string name="mixit_smart_applied_with_tx">Reordered playlist and built %1$d transitions</string>
 +    <string name="mixit_smart_readonly">This playlist cannot be reordered</string>
 +    <string name="mixit_smart_analyzed_toast">Analyzed %1$d songs with %2$s</string>
++    <string name="mixit_smart_analyzed_with_fails">Analyzed %1$d songs (%2$d failed) with %3$s</string>
++    <string name="mixit_smart_switching_engine">Switching to %1$s…</string>
++    <string name="mixit_smart_analyzing_track">Analyzing %1$d of %2$d · %3$s</string>
++    <string name="mixit_smart_analysis_failed">%1$d failed · %2$s</string>
++    <string name="mixit_smart_analysis_failed_count">%1$d failed — check network or retry</string>
++    <string name="mixit_smart_retry_failed">Retry %1$d Remaining</string>
 +    <string name="mixit_compat_half_double">2× tempo</string>
      <string name="settings_section_streaming">Streaming Link Resolver</string>
  </resources>
@@ -1194,10 +1511,10 @@ index 0000000..3b12ba7
 +}
 diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItSmartMixSheet.kt b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItSmartMixSheet.kt
 new file mode 100644
-index 0000000..f4142be
+index 0000000..2d0086b
 --- /dev/null
 +++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItSmartMixSheet.kt
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,519 @@
 +// MixItSmartMixSheet.kt
 +
 +package com.mochyy.mochymusic.ui.mixit
@@ -1259,6 +1576,11 @@ index 0000000..f4142be
 +    val running: Boolean = false,
 +    val done: Int = 0,
 +    val total: Int = 0,
++    val succeeded: Int = 0,
++    val failed: Int = 0,
++    val activeTitle: String = "",
++    val switchingEngine: Boolean = false,
++    val lastError: String? = null,
 +)
 +
 +/**
@@ -1271,7 +1593,7 @@ index 0000000..f4142be
 +    analysisProgress: () -> PlaylistAnalysisProgress,
 +    metaLookup: (String) -> TrackMixMeta?,
 +    analysisRevision: () -> Int,
-+    onStartAnalysis: (engineName: String) -> Unit,
++    onStartAnalysis: (engineId: String, engineName: String) -> Unit,
 +    onCancelAnalysis: () -> Unit,
 +    onApplyReorder: (ordered: List<PlaylistSong>, autoBuildTransitions: Boolean, avgMatchScore: Int) -> Unit,
 +) {
@@ -1419,16 +1741,38 @@ index 0000000..f4142be
 +                    .padding(14.dp),
 +            ) {
 +                Text(
-+                    text = if (progress.running) {
-+                        stringResource(R.string.mixit_smart_analyzing_progress, progress.done, progress.total)
-+                    } else {
-+                        stringResource(R.string.mixit_smart_analysis_status, analyzedCount, songs.size)
++                    text = when {
++                        progress.running && progress.switchingEngine ->
++                            stringResource(R.string.mixit_smart_switching_engine, activeEngine.name)
++                        progress.running && progress.activeTitle.isNotBlank() ->
++                            stringResource(R.string.mixit_smart_analyzing_track, progress.done, progress.total, progress.activeTitle)
++                        progress.running ->
++                            stringResource(R.string.mixit_smart_analyzing_progress, progress.done, progress.total)
++                        else ->
++                            stringResource(R.string.mixit_smart_analysis_status, analyzedCount, songs.size)
 +                    },
 +                    fontFamily = InterFontFamily,
 +                    fontWeight = FontWeight.SemiBold,
 +                    fontSize = 13.5.sp,
 +                    color = Color.White,
++                    maxLines = 1,
++                    overflow = TextOverflow.Ellipsis,
 +                )
++                if (progress.failed > 0) {
++                    Spacer(Modifier.height(3.dp))
++                    Text(
++                        text = if (!progress.lastError.isNullOrBlank()) {
++                            stringResource(R.string.mixit_smart_analysis_failed, progress.failed, progress.lastError)
++                        } else {
++                            stringResource(R.string.mixit_smart_analysis_failed_count, progress.failed)
++                        },
++                        fontFamily = InterFontFamily,
++                        fontSize = 11.5.sp,
++                        color = Color(0xFFFF8891),
++                        maxLines = 2,
++                        overflow = TextOverflow.Ellipsis,
++                    )
++                }
 +                Spacer(Modifier.height(8.dp))
 +                val fraction = when {
 +                    progress.running && progress.total > 0 -> progress.done.toFloat() / progress.total
@@ -1479,14 +1823,17 @@ index 0000000..f4142be
 +                                    if (remainingCount > 0) MixItColors.Gold.copy(alpha = 0.55f) else Color(0xFF39D98A).copy(alpha = 0.45f),
 +                                    CircleShape,
 +                                )
-+                                .clickable(enabled = remainingCount > 0) { onStartAnalysis(activeEngine.name) }
++                                .clickable(enabled = remainingCount > 0) { onStartAnalysis(activeEngine.id, activeEngine.name) }
 +                                .padding(vertical = 9.dp),
 +                        ) {
 +                            Text(
-+                                text = if (remainingCount > 0) {
-+                                    stringResource(R.string.mixit_smart_analyze_all, remainingCount)
-+                                } else {
-+                                    stringResource(R.string.mixit_smart_analyze_done)
++                                text = when {
++                                    remainingCount > 0 && progress.failed > 0 ->
++                                        stringResource(R.string.mixit_smart_retry_failed, remainingCount)
++                                    remainingCount > 0 ->
++                                        stringResource(R.string.mixit_smart_analyze_all, remainingCount)
++                                    else ->
++                                        stringResource(R.string.mixit_smart_analyze_done)
 +                                },
 +                                fontFamily = InterFontFamily,
 +                                fontWeight = FontWeight.SemiBold,

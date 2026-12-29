@@ -1,0 +1,105 @@
+diff --git a/pack/src/main/kotlin/com/mochyy/pack/deepmix/BeatEar.kt b/pack/src/main/kotlin/com/mochyy/pack/deepmix/BeatEar.kt
+index 7901a1c..9fbfe5b 100644
+--- a/pack/src/main/kotlin/com/mochyy/pack/deepmix/BeatEar.kt
++++ b/pack/src/main/kotlin/com/mochyy/pack/deepmix/BeatEar.kt
+@@ -30,6 +30,12 @@ internal object BeatEar {
+         return main().use { follow(close, it) }
+     }
+ 
++    /** runs against borrowed cached sessions without closing them (used during batch playlist analysis) */
++    fun hearWith(song: Pcm, front: Model, main: Model): Heard {
++        val close = listenClose(song, front)
++        return follow(close, main)
++    }
++
+     // what each frame sounds like, 128 numbers a frame
+     private fun listenClose(song: Pcm, model: Model): FloatArray {
+         val spectrum = Spectrum(Size, Hop)
+diff --git a/pack/src/main/kotlin/com/mochyy/pack/deepmix/DeepMixModule.kt b/pack/src/main/kotlin/com/mochyy/pack/deepmix/DeepMixModule.kt
+index 77ecb8e..7ebfc3d 100644
+--- a/pack/src/main/kotlin/com/mochyy/pack/deepmix/DeepMixModule.kt
++++ b/pack/src/main/kotlin/com/mochyy/pack/deepmix/DeepMixModule.kt
+@@ -33,10 +33,14 @@ private class DeepListener : SongListener {
+ 
+     override fun finish(): SongHearing? {
+         if (song.size < DeepMixModule.SampleRate * ShortestSeconds) return null
+-        // two songs finishing together take turns, so only one model is ever in memory
++        // two songs finishing together take turns, and cached sessions stay warm between consecutive tracks
+         return synchronized(Turn) {
+-            val beats = BeatEar.hear(song, front = { Model.load("beats_front.onnx") }, main = { Model.load("beats_main.onnx") })
+-            val voice = Model.load("voice.onnx").use { VoiceEar.hear(song, it) }
++            val beats = Model.withCached("beats_front.onnx") { front ->
++                Model.withCached("beats_main.onnx") { main ->
++                    BeatEar.hearWith(song, front, main)
++                }
++            }
++            val voice = Model.withCached("voice.onnx") { VoiceEar.hear(song, it) }
+             SongHearing(BeatEar.FramesPerSecond, beats.beat, beats.bar, voice)
+         }
+     }
+diff --git a/pack/src/main/kotlin/com/mochyy/pack/deepmix/Model.kt b/pack/src/main/kotlin/com/mochyy/pack/deepmix/Model.kt
+index b1fd486..587c292 100644
+--- a/pack/src/main/kotlin/com/mochyy/pack/deepmix/Model.kt
++++ b/pack/src/main/kotlin/com/mochyy/pack/deepmix/Model.kt
+@@ -8,6 +8,9 @@ import ai.onnxruntime.OrtSession
+ import java.nio.ByteBuffer
+ import java.nio.ByteOrder
+ import java.nio.FloatBuffer
++import java.util.concurrent.Executors
++import java.util.concurrent.ScheduledFuture
++import java.util.concurrent.TimeUnit
+ 
+ internal class Model private constructor(private val session: OrtSession) : AutoCloseable {
+     private val input = session.inputNames.first()
+@@ -26,14 +29,48 @@ internal class Model private constructor(private val session: OrtSession) : Auto
+     override fun close() = session.close()
+ 
+     companion object {
++        private const val IdleCloseSeconds = 20L
++        private val lock = Any()
++        private val cached = HashMap<String, Model>()
++        private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
++            Thread(r, "deepmix-idle-evict").apply { isDaemon = true }
++        }
++        private var pendingEvict: ScheduledFuture<*>? = null
++
++        /** Uses a cached OrtSession across consecutive songs during batch analysis, releasing RAM when idle. */
++        fun <T> withCached(name: String, block: (Model) -> T): T {
++            val model = synchronized(lock) {
++                pendingEvict?.cancel(false)
++                cached.getOrPut(name) { load(name) }
++            }
++            return try {
++                block(model)
++            } finally {
++                scheduleEvict()
++            }
++        }
++
++        private fun scheduleEvict() {
++            synchronized(lock) {
++                pendingEvict?.cancel(false)
++                pendingEvict = idleScheduler.schedule({
++                    val victims = synchronized(lock) {
++                        ArrayList(cached.values).also { cached.clear() }
++                    }
++                    victims.forEach { runCatching { it.close() } }
++                }, IdleCloseSeconds, TimeUnit.SECONDS)
++            }
++        }
++
+         fun load(name: String): Model {
+             val bytes = requireNotNull(Model::class.java.getResourceAsStream("/deepmix/$name")) { "$name isn't in the pack" }.use { it.readBytes() }
+             return OrtSession.SessionOptions().use { options ->
+-                // one thread, the caller's own: mochy listens on a quiet background thread and extra ones would run at full speed over the music
+-                options.setIntraOpNumThreads(1)
++                // Up to 4 threads so batch playlist analysis is fast while leaving headroom for audio playback
++                val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
++                options.setIntraOpNumThreads(threads)
+                 options.setInterOpNumThreads(1)
+                 options.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+-                // the arena keeps every scratch buffer it ever made, dozens of mb for a few seconds of work
++                // Keep arena off so RAM stays bounded across playlists
+                 options.setCPUArenaAllocator(false)
+                 options.setMemoryPatternOptimization(false)
+                 Model(OrtEnvironment.getEnvironment().createSession(bytes, options))
