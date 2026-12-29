@@ -1,0 +1,1835 @@
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysis.kt b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysis.kt
+index a3b32b4..c16c847 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysis.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysis.kt
+@@ -243,6 +243,37 @@ data class Vibe(
+     val minor: Boolean,
+ )
+ 
++/** lightweight per-track summary (no waveforms or beat arrays) used by playlist Mix badges and Smart Reorder */
++data class TrackMixMeta(
++    val bpm: Int?,
++    val bpmConfidence: Float,
++    val key: String?,
++    val keyConfidence: Float,
++    val energy: Float,
++    val danceability: Float,
++    val complete: Boolean,
++    val engineKey: String = "",
++) {
++    val reliableBpm: Int? get() = bpm?.takeIf { bpmConfidence >= MinBeatConfidence && it in 40..240 }
++    val reliableKey: String? get() = key?.takeIf { it.isNotBlank() && keyConfidence >= MinKeyConfidence }
++    val camelotCode: String? get() = Harmony.camelotCode(reliableKey)
++    val shortKey: String? get() = Harmony.shortKey(reliableKey)
++    val isAnalyzed: Boolean get() = reliableBpm != null || reliableKey != null
++}
++
++internal const val MinKeyConfidence = 0.28f
++
++fun TrackAnalysis.toMixMeta(engineKey: String = heardBy): TrackMixMeta = TrackMixMeta(
++    bpm = bpm?.takeIf { it.isFinite() && beatsMs.size >= MinBeats }?.roundToInt(),
++    bpmConfidence = bpmConfidence,
++    key = key?.takeIf { it.isNotBlank() },
++    keyConfidence = keyConfidence,
++    energy = vibe.energy.coerceIn(0f, 1f),
++    danceability = vibe.danceability.coerceIn(0f, 1f),
++    complete = complete,
++    engineKey = engineKey,
++)
++
+ class StreamingTrackAnalyzer(private val listener: BeatNet, private val engine: CrossmixEngine? = null) : AutoCloseable {
+     private val ear = engine?.listen(SampleRate)
+     // the last FrameSize samples, written round and round; read oldest-first for each frame
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt
+index 56ef3d1..9123e7b 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixAnalysisRepository.kt
+@@ -43,6 +43,8 @@ class CrossmixAnalysisRepository(
+     private val memory = android.util.LruCache<String, TrackAnalysis>(16)
+     // lightweight BPM-only cache for large Mix It playlists so scrolling 1000+ songs never deserializes waveforms
+     private val bpmCache = android.util.LruCache<String, Int>(2048)
++    // lightweight BPM + key + energy cache for Mix It badges & Smart Reorder
++    private val mixMetaCache = android.util.LruCache<String, TrackMixMeta>(2048)
+     private val inFlight = ConcurrentHashMap<String, Pending>()
+     private val failures = ConcurrentHashMap<String, String>()
+     // reading the weights takes a moment, so it waits for the first song that needs them
+@@ -88,12 +90,14 @@ class CrossmixAnalysisRepository(
+         editorDispatcher.close()
+         memory.evictAll()
+         bpmCache.evictAll()
++        mixMetaCache.evictAll()
+     }
+ 
+     // keeps a few nearby track analyses hot in ram and drops older ones that are already saved on disk
+     fun trimMemory() {
+         memory.trimToSize(4)
+         bpmCache.trimToSize(256)
++        mixMetaCache.trimToSize(256)
+         failures.clear()
+     }
+ 
+@@ -101,6 +105,7 @@ class CrossmixAnalysisRepository(
+     fun forgetHeard() {
+         memory.evictAll()
+         bpmCache.evictAll()
++        mixMetaCache.evictAll()
+         failures.clear()
+     }
+ 
+@@ -190,6 +195,7 @@ class CrossmixAnalysisRepository(
+             if (memory.get(mediaId)?.complete == true && !analysis.complete) return
+             memory.put(mediaId, analysis)
+             bpmCache.put(mediaId, reliableBpmOf(analysis) ?: NoBpm)
++            mixMetaCache.put(mediaId, analysis.toMixMeta(engineKey()))
+         }
+         // when the pack missed a song, the built-in answer never replaces a fuller one it already has on disk
+         if (analysis.complete || analysis.heardBy == engineKey()) write(mediaId, analysis)
+@@ -210,6 +216,7 @@ class CrossmixAnalysisRepository(
+         memory.get(mediaId) ?: read(mediaId)?.also {
+             memory.put(mediaId, it)
+             bpmCache.put(mediaId, reliableBpmOf(it) ?: NoBpm)
++            mixMetaCache.put(mediaId, it.toMixMeta(engineKey()))
+         }
+ 
+     /** lightweight BPM lookup for playlist rows: avoids deserializing waveform/energy arrays or thrashing the 16-entry analysis cache */
+@@ -225,6 +232,23 @@ class CrossmixAnalysisRepository(
+         return bpm
+     }
+ 
++    /** lightweight BPM + Camelot key + energy lookup for Mix It badges & Smart Reorder; skips waveforms and beat arrays */
++    fun cachedMixMeta(mediaId: String): TrackMixMeta? {
++        memory.get(mediaId)?.let { analysis ->
++            val meta = analysis.toMixMeta(engineKey())
++            mixMetaCache.put(mediaId, meta)
++            return meta
++        }
++        mixMetaCache.get(mediaId)?.let { cached ->
++            if (cached.engineKey == engineKey()) {
++                return cached.takeIf { it.isAnalyzed || it.complete }
++            }
++        }
++        val meta = readMixMetaHeader(mediaId)
++        mixMetaCache.put(mediaId, meta ?: TrackMixMeta(null, 0f, null, 0f, 0.5f, 0.5f, complete = false, engineKey = engineKey()))
++        return meta
++    }
++
+     private fun reliableBpmOf(analysis: TrackAnalysis): Int? =
+         analysis.takeIf { it.isBeatReliable }?.bpm?.takeIf { it.isFinite() }?.roundToInt()
+ 
+@@ -242,6 +266,59 @@ class CrossmixAnalysisRepository(
+         }
+     }.getOrNull()
+ 
++    private fun readMixMetaHeader(mediaId: String): TrackMixMeta? = runCatching {
++        val file = cacheFile(mediaId)
++        if (!file.exists()) return null
++        DataInputStream(BufferedInputStream(file.inputStream(), 256)).use { input ->
++            if (input.readInt() != CacheVersion) return null
++            input.readLong() // analyzedMs
++            val complete = input.readBoolean()
++            val bpmRaw = input.readFloat().takeUnless { it.isNaN() }
++            val bpmConfidence = input.readFloat()
++            val beatsCount = input.readInt().coerceIn(0, MaxCachedArray)
++            input.skipFully(beatsCount.toLong() * 8L)
++            val barBeatsCount = input.readInt().coerceIn(0, MaxCachedArray)
++            input.skipFully(barBeatsCount.toLong() * 4L)
++            val sectionBarsCount = input.readInt().coerceIn(0, MaxCachedArray)
++            input.skipFully(sectionBarsCount.toLong() * 4L)
++            val key = input.readUTF().ifBlank { null }
++            val keyConfidence = input.readFloat()
++            input.skipFully(16L) // leadingSilenceEndMs + trailingSilenceStartMs
++            val energyCount = input.readInt().coerceIn(0, MaxCachedArray)
++            input.skipFully(energyCount.toLong() * 4L)
++            val bassCount = input.readInt().coerceIn(0, MaxCachedArray)
++            input.skipFully(bassCount.toLong() * 4L)
++            val brightnessCount = input.readInt().coerceIn(0, MaxCachedArray)
++            input.skipFully(brightnessCount.toLong() * 4L)
++            val vibeEnergy = input.readFloat().coerceIn(0f, 1f)
++            val vibeDance = input.readFloat().coerceIn(0f, 1f)
++            val bpm = bpmRaw?.takeIf { it.isFinite() && beatsCount >= MinBeats }?.roundToInt()
++            TrackMixMeta(
++                bpm = bpm,
++                bpmConfidence = bpmConfidence,
++                key = key,
++                keyConfidence = keyConfidence,
++                energy = vibeEnergy,
++                danceability = vibeDance,
++                complete = complete,
++                engineKey = engineKey(),
++            )
++        }
++    }.getOrNull()
++
++    private fun DataInputStream.skipFully(bytes: Long) {
++        var remaining = bytes
++        while (remaining > 0L) {
++            val skipped = skip(remaining)
++            if (skipped <= 0L) {
++                if (read() == -1) return
++                remaining -= 1L
++            } else {
++                remaining -= skipped
++            }
++        }
++    }
++
+     /** why the last analysis of mediaId came back empty, if it did */
+     fun lastFailure(mediaId: String): String? = failures[mediaId]
+ 
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/KeyFinder.kt b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/KeyFinder.kt
+index 8c94143..b488e1c 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/KeyFinder.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/KeyFinder.kt
+@@ -116,6 +116,36 @@ object Harmony {
+ 
+     fun pitchClass(key: String?): Int? = key?.substringBefore(' ')?.let(Names::indexOf)?.takeIf { it >= 0 }
+ 
++    /** standard DJ Camelot wheel code such as "8A" (A minor) or "8B" (C major), null when key is unknown */
++    fun camelotCode(key: String?): String? {
++        val (ring, minor) = camelot(key) ?: return null
++        val number = ((ring + 7) % 12) + 1
++        return "$number${if (minor) "A" else "B"}"
++    }
++
++    /** 1..12 Camelot wheel number (8 for A minor / C major), null when key is unknown */
++    fun camelotNumber(key: String?): Int? = camelot(key)?.first?.let { ((it + 7) % 12) + 1 }
++
++    /** linear index 0..23 walking smoothly around the Camelot wheel (1A, 1B, 2B, 2A, ...) */
++    fun camelotWheelOrder(key: String?): Int? {
++        val (ring, minor) = camelot(key) ?: return null
++        val number = (ring + 7) % 12
++        val innerFirst = (number % 2 == 0)
++        val modeStep = if (innerFirst) {
++            if (minor) 0 else 1
++        } else {
++            if (minor) 1 else 0
++        }
++        return number * 2 + modeStep
++    }
++
++    /** compact musical key label such as "Am", "C", or "F#m" */
++    fun shortKey(key: String?): String? {
++        val pc = pitchClass(key) ?: return null
++        val minor = key!!.endsWith("minor")
++        return Names[pc] + if (minor) "m" else ""
++    }
++
+     /** distance on the camelot wheel: 0 same key, 1 a neighbour or relative major/minor, more means they clash */
+     fun camelotDistance(a: String?, b: String?): Int? {
+         val ca = camelot(a) ?: return null
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt b/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt
+index 1cfad31..b4662b1 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/playback/MusicService.kt
+@@ -769,6 +769,9 @@ class MusicService :
+     fun cachedTrackBpm(mediaId: String): Int? =
+         crossmixAnalysisRepository.cachedReliableBpm(mediaId)
+ 
++    fun cachedTrackMixMeta(mediaId: String): com.mochyy.mochymusic.crossmix.TrackMixMeta? =
++        crossmixAnalysisRepository.cachedMixMeta(mediaId)
++
+     suspend fun fetchLyricsForMixIt(item: MediaItem): String? = withContext(Dispatchers.IO) {
+         val stored = runCatching { database.lyrics(item.mediaId).first() }.getOrNull()?.takeIf { it.stillStands() }
+         if (stored != null) return@withContext stored.lyrics.takeUnless { it == LyricsEntity.LYRICS_NOT_FOUND }
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt b/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt
+index 4588bb3..65fc86e 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/playback/PlayerConnection.kt
+@@ -540,6 +540,9 @@ class PlayerConnection(
+     fun cachedTrackBpm(mediaId: String): Int? =
+         service.cachedTrackBpm(mediaId)
+ 
++    fun cachedTrackMixMeta(mediaId: String): com.mochyy.mochymusic.crossmix.TrackMixMeta? =
++        service.cachedTrackMixMeta(mediaId)
++
+     suspend fun fetchLyricsForMixIt(item: MediaItem): String? = service.fetchLyricsForMixIt(item)
+ 
+     fun notifyMixItChanged(playlistId: String) = service.notifyMixItChanged(playlistId)
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/ui/component/detail/PlaylistModeBar.kt b/app/src/main/kotlin/com/mochyy/mochymusic/ui/component/detail/PlaylistModeBar.kt
+index b25cb75..d720294 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/ui/component/detail/PlaylistModeBar.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/component/detail/PlaylistModeBar.kt
+@@ -81,6 +81,8 @@ sealed interface PlaylistModeBar {
+         val customCount: Int,
+         val onOptions: () -> Unit,
+         val onDone: () -> Unit,
++        val onSmartMix: (() -> Unit)? = null,
++        val isAnalyzing: Boolean = false,
+     ) : PlaylistModeBar
+ }
+ 
+@@ -157,6 +159,15 @@ internal fun PlaylistModeBarRow(
+                     accentDot = Color(0xFFF5D64B),
+                 )
+                 Spacer(Modifier.weight(1f))
++                if (mode.onSmartMix != null) {
++                    ModeCircleButton(
++                        icon = R.drawable.sparks,
++                        contentDescription = stringResource(R.string.mixit_smart_open),
++                        filled = mode.isAnalyzing,
++                        onClick = mode.onSmartMix,
++                    )
++                    Spacer(Modifier.width(8.dp))
++                }
+                 ModeCircleButton(
+                     icon = R.drawable.tune,
+                     contentDescription = stringResource(R.string.mixit_playlist_settings_title),
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItConnectorRow.kt b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItConnectorRow.kt
+index 1589e93..4388863 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItConnectorRow.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItConnectorRow.kt
+@@ -33,8 +33,11 @@ import androidx.compose.ui.text.style.TextOverflow
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
+ import com.mochyy.mochymusic.R
++import com.mochyy.mochymusic.crossmix.TrackMixMeta
+ import com.mochyy.mochymusic.db.entities.PlaylistTransition
+ import com.mochyy.mochymusic.mixit.MixItPlanner
++import com.mochyy.mochymusic.mixit.MixItSmartReorder
++import com.mochyy.mochymusic.mixit.PairCompatibility
+ import com.mochyy.mochymusic.ui.component.detail.PlaylistInset
+ import com.mochyy.mochymusic.ui.component.pressBounce
+ import com.mochyy.mochymusic.ui.theme.CircleShape
+@@ -47,6 +50,8 @@ internal fun MixItTransitionConnectorRow(
+     fallbackLabel: String,
+     onEditClick: () -> Unit,
+     modifier: Modifier = Modifier,
++    outMeta: TrackMixMeta? = null,
++    inMeta: TrackMixMeta? = null,
+ ) {
+     val isCustom = transition != null
+     val context = LocalContext.current
+@@ -56,6 +61,36 @@ internal fun MixItTransitionConnectorRow(
+     val cueSummary = remember(transition) {
+         transition?.let { "${formatMixClock(it.outStartMs)} → ${formatMixClock(it.inStartMs)}" }
+     }
++    val pairMatch = remember(outMeta, inMeta) {
++        if (outMeta != null || inMeta != null) MixItSmartReorder.pairMatch(outMeta, inMeta) else null
++    }
++    val compatSummary = remember(pairMatch, context) {
++        val m = pairMatch ?: return@remember null
++        if (m.compatibility == PairCompatibility.UNKNOWN) return@remember null
++        val parts = mutableListOf<String>()
++        if (m.outCamelot != null && m.inCamelot != null) {
++            parts.add(if (m.outCamelot == m.inCamelot) m.outCamelot else "${m.outCamelot}→${m.inCamelot}")
++        }
++        val diff = m.bpmDiff
++        if (diff != null) {
++            parts.add(
++                when {
++                    m.halfDoubleMatch -> context.getString(R.string.mixit_compat_half_double)
++                    diff == 0 -> "= BPM"
++                    diff > 0 -> "+$diff BPM"
++                    else -> "$diff BPM"
++                },
++            )
++        }
++        if (parts.isEmpty()) null else parts.joinToString(" · ")
++    }
++    val compatColor = when (pairMatch?.compatibility) {
++        PairCompatibility.PERFECT -> Color(0xFF39D98A)
++        PairCompatibility.GOOD -> MixItColors.GoldBright
++        PairCompatibility.FAIR -> Color(0xFFFFB25A)
++        PairCompatibility.CLASH -> Color(0xFFFF6B76)
++        else -> null
++    }
+     val interaction = remember { MutableInteractionSource() }
+ 
+     Row(
+@@ -73,7 +108,13 @@ internal fun MixItTransitionConnectorRow(
+                     modifier = Modifier
+                         .size(if (isCustom) 7.dp else 5.dp)
+                         .clip(CircleShape)
+-                        .background(if (isCustom) MixItColors.Gold else Color.White.copy(alpha = 0.35f)),
++                        .background(
++                            when {
++                                isCustom -> MixItColors.Gold
++                                compatColor != null -> compatColor
++                                else -> Color.White.copy(alpha = 0.35f)
++                            },
++                        ),
+                 )
+                 Text(
+                     text = label,
+@@ -84,7 +125,20 @@ internal fun MixItTransitionConnectorRow(
+                     maxLines = 1,
+                     overflow = TextOverflow.Ellipsis,
+                 )
+-                if (cueSummary != null) {
++                if (compatSummary != null && compatColor != null) {
++                    Text(
++                        text = compatSummary,
++                        fontFamily = FontFamily.Monospace,
++                        fontWeight = FontWeight.SemiBold,
++                        fontSize = 9.5.sp,
++                        color = compatColor,
++                        maxLines = 1,
++                        modifier = Modifier
++                            .clip(CircleShape)
++                            .background(compatColor.copy(alpha = 0.14f))
++                            .padding(horizontal = 6.dp, vertical = 1.dp),
++                    )
++                } else if (cueSummary != null) {
+                     Text(
+                         text = cueSummary,
+                         fontFamily = FontFamily.Monospace,
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItPickers.kt b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItPickers.kt
+index 7a1a622..c4b9853 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItPickers.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItPickers.kt
+@@ -1072,6 +1072,7 @@ internal fun PopupSheetState.showMixItPlaylistOptions(
+     onToggleEnabled: (Boolean) -> Unit,
+     onSelectFallback: (MixItFallbackMode) -> Unit,
+     onClearAll: () -> Unit,
++    onOpenSmartMix: (() -> Unit)? = null,
+ ) {
+     var enabledState by mutableStateOf(mixItEnabled)
+     var fallbackState by mutableStateOf(currentFallback)
+@@ -1101,6 +1102,39 @@ internal fun PopupSheetState.showMixItPlaylistOptions(
+             )
+             Spacer(Modifier.height(14.dp))
+ 
++            if (onOpenSmartMix != null) {
++                Row(
++                    verticalAlignment = Alignment.CenterVertically,
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .clip(RoundedCornerShape(16.dp))
++                        .background(MixItColors.GoldSoft)
++                        .border(1.dp, MixItColors.Gold.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
++                        .clickable {
++                            handle?.dismiss()
++                            onOpenSmartMix()
++                        }
++                        .padding(horizontal = 16.dp, vertical = 13.dp),
++                ) {
++                    Icon(
++                        painter = painterResource(R.drawable.sparks),
++                        contentDescription = null,
++                        tint = MixItColors.Gold,
++                        modifier = Modifier.size(18.dp),
++                    )
++                    Spacer(Modifier.width(10.dp))
++                    Text(
++                        text = stringResource(R.string.mixit_smart_open),
++                        fontFamily = InterFontFamily,
++                        fontWeight = FontWeight.SemiBold,
++                        fontSize = 15.sp,
++                        color = MixItColors.GoldBright,
++                        modifier = Modifier.weight(1f),
++                    )
++                }
++                Spacer(Modifier.height(12.dp))
++            }
++
+             Row(
+                 verticalAlignment = Alignment.CenterVertically,
+                 modifier = Modifier
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt b/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt
+index 1261d36..f226cda 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/screens/playlist/LocalPlaylistScreen.kt
+@@ -104,12 +104,20 @@ import com.mochyy.mochymusic.constants.PlaylistSongSortType
+ import com.mochyy.mochymusic.constants.PlaylistSongSortTypeKey
+ import com.mochyy.mochymusic.constants.PlaylistSortType
+ import com.mochyy.mochymusic.constants.ProfilePicUriKey
++import com.mochyy.mochymusic.crossmix.TrackMixMeta
+ import com.mochyy.mochymusic.mixit.MixItFallbackMode
++import com.mochyy.mochymusic.mixit.MixItSmartReorder
+ import com.mochyy.mochymusic.ui.mixit.MixItActiveBanner
+ import com.mochyy.mochymusic.ui.mixit.MixItTransitionConnectorRow
++import com.mochyy.mochymusic.ui.mixit.PlaylistAnalysisProgress
+ import com.mochyy.mochymusic.ui.mixit.fallbackDisplayLabel
+ import com.mochyy.mochymusic.ui.mixit.showMixItPlaylistOptions
++import com.mochyy.mochymusic.ui.mixit.showMixItSmartMixSheet
+ import com.mochyy.mochymusic.ui.mixit.showMixItTransitionEditor
++import androidx.compose.runtime.DisposableEffect
++import androidx.compose.runtime.mutableIntStateOf
++import androidx.compose.runtime.mutableStateMapOf
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.withContext
+ import kotlin.math.roundToInt
+@@ -297,6 +305,136 @@ fun LocalPlaylistScreen(
+         isMixItMode = true
+     }
+ 
++    val crossmixEngineKey by playerConnection.crossmixEngineKey.collectAsState()
++    val mixMetaMap = remember { mutableStateMapOf<String, TrackMixMeta>() }
++    var analysisRevision by remember { mutableIntStateOf(0) }
++    var analysisProgress by remember { mutableStateOf(PlaylistAnalysisProgress()) }
++    var analysisJob by remember { mutableStateOf<Job?>(null) }
++
++    // Load cached BPM/Camelot/energy summaries for the active engine (Mochy built-in or Deep Mix pack)
++    LaunchedEffect(isMixItMode, songs, crossmixEngineKey) {
++        if (!isMixItMode) return@LaunchedEffect
++        val loaded = withContext(Dispatchers.IO) {
++            songs.associate { ps ->
++                ps.song.id to playerConnection.cachedTrackMixMeta(ps.song.id)
++            }
++        }
++        mixMetaMap.clear()
++        loaded.forEach { (id, meta) -> if (meta != null) mixMetaMap[id] = meta }
++        analysisRevision++
++    }
++
++    DisposableEffect(Unit) {
++        onDispose {
++            analysisJob?.cancel()
++            analysisJob = null
++        }
++    }
++
++    fun cancelPlaylistAnalysis() {
++        analysisJob?.cancel()
++        analysisJob = null
++        analysisProgress = PlaylistAnalysisProgress()
++    }
++
++    fun startPlaylistAnalysis(engineName: String) {
++        if (analysisJob?.isActive == true) return
++        val targets = songs.filter { mixMetaMap[it.song.id]?.isAnalyzed != true }
++        if (targets.isEmpty()) return
++        analysisProgress = PlaylistAnalysisProgress(running = true, done = 0, total = targets.size)
++        analysisJob = coroutineScope.launch {
++            var done = 0
++            var succeeded = 0
++            try {
++                for (ps in targets) {
++                    val result = runCatching {
++                        playerConnection.analyzeTrackForMixIt(ps.song.toMediaItem())
++                    }.getOrNull()
++                    if (result != null) {
++                        val meta = withContext(Dispatchers.IO) {
++                            playerConnection.cachedTrackMixMeta(ps.song.id)
++                        }
++                        if (meta != null) mixMetaMap[ps.song.id] = meta
++                        succeeded++
++                    }
++                    done++
++                    analysisProgress = PlaylistAnalysisProgress(running = true, done = done, total = targets.size)
++                    analysisRevision++
++                }
++                if (succeeded > 0) {
++                    com.mochyy.mochymusic.ui.component.TopToaster.show(
++                        text = context.getString(R.string.mixit_smart_analyzed_toast, succeeded, engineName),
++                        iconRes = R.drawable.sparks,
++                    )
++                }
++            } finally {
++                analysisProgress = PlaylistAnalysisProgress()
++                analysisJob = null
++            }
++        }
++    }
++
++    fun openSmartMixSheet() {
++        if (songs.size < 2) {
++            com.mochyy.mochymusic.ui.component.TopToaster.show(
++                text = context.getString(R.string.mixit_need_two_songs),
++                iconRes = R.drawable.sparks,
++            )
++            return
++        }
++        menuState.showMixItSmartMixSheet(
++            songs = songs,
++            editable = editable,
++            analysisProgress = { analysisProgress },
++            metaLookup = { mixMetaMap[it] },
++            analysisRevision = { analysisRevision },
++            onStartAnalysis = ::startPlaylistAnalysis,
++            onCancelAnalysis = ::cancelPlaylistAnalysis,
++            onApplyReorder = { ordered, autoBuildTransitions, avgScore ->
++                coroutineScope.launch {
++                    onSortTypeChange(PlaylistSongSortType.CUSTOM)
++                    viewModel.applySmartOrder(ordered)
++                    mutableSongs.clear()
++                    mutableSongs.addAll(ordered)
++                    var builtCount = 0
++                    if (autoBuildTransitions && ordered.size >= 2) {
++                        val generated = withContext(Dispatchers.IO) {
++                            (0 until ordered.lastIndex).mapNotNull { i ->
++                                val outSong = ordered[i].song
++                                val inSong = ordered[i + 1].song
++                                val outAnalysis = playerConnection.cachedTrackAnalysis(outSong.id)
++                                val inAnalysis = playerConnection.cachedTrackAnalysis(inSong.id)
++                                if (outAnalysis == null && inAnalysis == null) return@mapNotNull null
++                                MixItSmartReorder.buildAutoTransition(
++                                    playlistId = viewModel.playlistId,
++                                    fromSongId = outSong.id,
++                                    outDurationMs = (outSong.song.duration.coerceAtLeast(1) * 1_000L),
++                                    outAnalysis = outAnalysis,
++                                    toSongId = inSong.id,
++                                    inDurationMs = (inSong.song.duration.coerceAtLeast(1) * 1_000L),
++                                    inAnalysis = inAnalysis,
++                                )
++                            }
++                        }
++                        if (generated.isNotEmpty()) {
++                            viewModel.applyTransitions(generated)
++                            builtCount = generated.size
++                        }
++                    }
++                    playerConnection.notifyMixItChanged(viewModel.playlistId)
++                    com.mochyy.mochymusic.ui.component.TopToaster.show(
++                        text = if (builtCount > 0) {
++                            context.getString(R.string.mixit_smart_applied_with_tx, builtCount)
++                        } else {
++                            context.getString(R.string.mixit_smart_applied, avgScore)
++                        },
++                        iconRes = R.drawable.sparks,
++                    )
++                }
++            },
++        )
++    }
++
+     if (isSearching) {
+         BackHandler {
+             isSearching = false
+@@ -631,6 +769,8 @@ fun LocalPlaylistScreen(
+             )
+             isMixItMode -> PlaylistModeBar.MixIt(
+                 customCount = activeCustomCount,
++                onSmartMix = ::openSmartMixSheet,
++                isAnalyzing = analysisProgress.running,
+                 onOptions = {
+                     menuState.showMixItPlaylistOptions(
+                         mixItEnabled = mixItEnabled,
+@@ -648,6 +788,7 @@ fun LocalPlaylistScreen(
+                             viewModel.clearAllTransitions()
+                             playerConnection.notifyMixItChanged(viewModel.playlistId)
+                         },
++                        onOpenSmartMix = ::openSmartMixSheet,
+                     )
+                 },
+                 onDone = { isMixItMode = false },
+@@ -766,14 +907,8 @@ fun LocalPlaylistScreen(
+             ) {
+                 val currentItem by rememberUpdatedState(song)
+                 val nextSong = if (isMixItMode && index < displayedSongs.lastIndex) displayedSongs[index + 1] else null
+-                // skip spawning a bpm coroutine per row outside mix-it mode
+-                val cachedBpm = if (isMixItMode) {
+-                    produceState<Int?>(initialValue = null, key1 = song.song.id) {
+-                        value = withContext(Dispatchers.IO) {
+-                            playerConnection.cachedTrackBpm(song.song.id)
+-                        }
+-                    }.value
+-                } else null
++                val songMeta = if (isMixItMode) mixMetaMap[song.song.id] else null
++                val nextMeta = if (isMixItMode && nextSong != null) mixMetaMap[nextSong.song.id] else null
+ 
+                 fun deleteFromPlaylist() {
+                     val browseId = playlist?.playlist?.browseId
+@@ -833,7 +968,13 @@ fun LocalPlaylistScreen(
+                     val baseSubtitle = remember(song.song.artists, song.song.song.duration) {
+                         "${song.song.artists.joinToString { it.name }} • ${makeTimeString(song.song.song.duration * 1000L)}"
+                     }
+-                    val bpmSuffix = if (isMixItMode && cachedBpm != null) " • $cachedBpm BPM" else ""
++                    val bpmSuffix = remember(isMixItMode, songMeta) {
++                        if (!isMixItMode || songMeta == null) return@remember ""
++                        buildString {
++                            songMeta.reliableBpm?.let { append(" • $it BPM") }
++                            songMeta.camelotCode?.let { append(" • $it") }
++                        }
++                    }
+                     PlaylistTrackRow(
+                         thumbnailUrl = song.song.song.thumbnailUrl,
+                         songId = song.song.id,
+@@ -936,6 +1077,8 @@ fun LocalPlaylistScreen(
+                         MixItTransitionConnectorRow(
+                             transition = existing,
+                             fallbackLabel = fallbackLabel,
++                            outMeta = songMeta,
++                            inMeta = nextMeta,
+                             onEditClick = {
+                                 menuState.showMixItTransitionEditor(
+                                     playlistId = viewModel.playlistId,
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/viewmodels/LocalPlaylistViewModel.kt b/app/src/main/kotlin/com/mochyy/mochymusic/viewmodels/LocalPlaylistViewModel.kt
+index 2c903c3..bd01a2c 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/viewmodels/LocalPlaylistViewModel.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/viewmodels/LocalPlaylistViewModel.kt
+@@ -98,6 +98,26 @@ constructor(
+         database.query { clearPlaylistTransitions(playlistId) }
+     }
+ 
++    /** Atomically rewrites playlist positions to match [orderedSongs] (Smart Reorder). */
++    suspend fun applySmartOrder(orderedSongs: List<PlaylistSong>) = kotlinx.coroutines.withContext(Dispatchers.IO) {
++        if (orderedSongs.isEmpty()) return@withContext
++        database.transaction {
++            orderedSongs.forEachIndexed { index, playlistSong ->
++                if (playlistSong.map.position != index) {
++                    update(playlistSong.map.copy(position = index))
++                }
++            }
++        }
++    }
++
++    /** Atomically saves generated Crossmix transitions for consecutive playlist pairs. */
++    suspend fun applyTransitions(items: List<PlaylistTransition>) = kotlinx.coroutines.withContext(Dispatchers.IO) {
++        if (items.isEmpty()) return@withContext
++        database.transaction {
++            items.forEach { upsert(it) }
++        }
++    }
++
+     // where an imported playlist came from, for crediting whoever made it there
+     val imported =
+         database
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index b9a7c66..043ea95 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -517,5 +517,43 @@
+     <string name="mixit_clear_all">Reset all %1$d custom transitions</string>
+     <string name="mixit_clear_all_confirm">Tap again to reset all %1$d custom transitions</string>
+     <string name="mixit_need_two_songs">Add at least 2 songs to customize transitions</string>
++    <string name="mixit_smart_title">Smart Mix &amp; Reorder</string>
++    <string name="mixit_smart_subtitle">Analyze BPM, musical key, and energy to order tracks for smoother transitions</string>
++    <string name="mixit_smart_open">Smart Reorder &amp; Analyze</string>
++    <string name="mixit_smart_engine_heading">Analysis Engine</string>
++    <string name="mixit_smart_engine_hint">Choose Mochy\'s built-in Crossmix engine or an installed pack such as Deep Mix</string>
++    <string name="mixit_smart_analysis_heading">Playlist Analysis</string>
++    <string name="mixit_smart_analysis_status">%1$d of %2$d songs analyzed (BPM &amp; key)</string>
++    <string name="mixit_smart_analyzing_progress">Analyzing %1$d of %2$d songs…</string>
++    <string name="mixit_smart_analyze_all">Analyze Remaining (%1$d)</string>
++    <string name="mixit_smart_analyze_done">All songs analyzed</string>
++    <string name="mixit_smart_cancel">Cancel</string>
++    <string name="mixit_smart_order_heading">Reorder Mode</string>
++    <string name="mixit_smart_mode_flow_label">Smart Flow</string>
++    <string name="mixit_smart_mode_flow_sub">Balances BPM, Camelot key, and energy like Spotify Smart Reorder</string>
++    <string name="mixit_smart_mode_bpm_up_label">Tempo Up</string>
++    <string name="mixit_smart_mode_bpm_up_sub">Slow to fast BPM for workouts and rising energy</string>
++    <string name="mixit_smart_mode_bpm_down_label">Tempo Down</string>
++    <string name="mixit_smart_mode_bpm_down_sub">Fast to slow BPM for chill or cool-down sets</string>
++    <string name="mixit_smart_mode_harmonic_label">Harmonic Wheel</string>
++    <string name="mixit_smart_mode_harmonic_sub">Walks the Camelot wheel so adjacent tracks stay in key</string>
++    <string name="mixit_smart_mode_energy_arc_label">Energy Arc</string>
++    <string name="mixit_smart_mode_energy_arc_sub">Warm-up, peak, and smooth cool-down progression</string>
++    <string name="mixit_smart_anchor_first">Keep first song locked</string>
++    <string name="mixit_smart_auto_transitions">Auto-build Crossmix transitions</string>
++    <string name="mixit_smart_auto_transitions_sub">Writes beat-matched starting transitions for every analyzed pair</string>
++    <string name="mixit_smart_preview_heading">Flow Preview</string>
++    <string name="mixit_smart_preview_before">Current order</string>
++    <string name="mixit_smart_preview_after">Smart order</string>
++    <string name="mixit_smart_preview_score">%1$d%% match</string>
++    <string name="mixit_smart_preview_clashes">%1$d clash</string>
++    <string name="mixit_smart_preview_clashes_plural">%1$d clashes</string>
++    <string name="mixit_smart_preview_need_analysis">Analyze at least 2 songs to preview and apply Smart Reorder</string>
++    <string name="mixit_smart_apply">Apply Smart Reorder</string>
++    <string name="mixit_smart_applied">Reordered playlist (%1$d%% avg match)</string>
++    <string name="mixit_smart_applied_with_tx">Reordered playlist and built %1$d transitions</string>
++    <string name="mixit_smart_readonly">This playlist cannot be reordered</string>
++    <string name="mixit_smart_analyzed_toast">Analyzed %1$d songs with %2$s</string>
++    <string name="mixit_compat_half_double">2× tempo</string>
+     <string name="settings_section_streaming">Streaming Link Resolver</string>
+ </resources>
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/mixit/MixItSmartReorder.kt b/app/src/main/kotlin/com/mochyy/mochymusic/mixit/MixItSmartReorder.kt
+new file mode 100644
+index 0000000..3b12ba7
+--- /dev/null
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/mixit/MixItSmartReorder.kt
+@@ -0,0 +1,462 @@
++// MixItSmartReorder.kt
++
++package com.mochyy.mochymusic.mixit
++
++import androidx.annotation.StringRes
++import com.mochyy.mochymusic.R
++import com.mochyy.mochymusic.crossmix.Harmony
++import com.mochyy.mochymusic.crossmix.TrackAnalysis
++import com.mochyy.mochymusic.crossmix.TrackMixMeta
++import com.mochyy.mochymusic.db.entities.PlaylistTransition
++import kotlin.math.abs
++import kotlin.math.min
++import kotlin.math.roundToInt
++
++/** Spotify-style ordering strategies for mixed playlists. */
++enum class SmartReorderMode(
++    @StringRes val labelRes: Int,
++    @StringRes val subtitleRes: Int,
++) {
++    SMART_FLOW(
++        labelRes = R.string.mixit_smart_mode_flow_label,
++        subtitleRes = R.string.mixit_smart_mode_flow_sub,
++    ),
++    BPM_ASCENDING(
++        labelRes = R.string.mixit_smart_mode_bpm_up_label,
++        subtitleRes = R.string.mixit_smart_mode_bpm_up_sub,
++    ),
++    BPM_DESCENDING(
++        labelRes = R.string.mixit_smart_mode_bpm_down_label,
++        subtitleRes = R.string.mixit_smart_mode_bpm_down_sub,
++    ),
++    HARMONIC_WHEEL(
++        labelRes = R.string.mixit_smart_mode_harmonic_label,
++        subtitleRes = R.string.mixit_smart_mode_harmonic_sub,
++    ),
++    ENERGY_ARC(
++        labelRes = R.string.mixit_smart_mode_energy_arc_label,
++        subtitleRes = R.string.mixit_smart_mode_energy_arc_sub,
++    ),
++}
++
++enum class PairCompatibility {
++    PERFECT,
++    GOOD,
++    FAIR,
++    CLASH,
++    UNKNOWN,
++}
++
++data class PairMatch(
++    val compatibility: PairCompatibility,
++    val score: Int,
++    val bpmDiff: Int?,
++    val bpmPercent: Float?,
++    val halfDoubleMatch: Boolean,
++    val camelotDistance: Int?,
++    val outCamelot: String?,
++    val inCamelot: String?,
++)
++
++data class TrackReorderInput(
++    val id: String,
++    val meta: TrackMixMeta?,
++)
++
++data class ReorderReport(
++    val avgScore: Int,
++    val perfectPairs: Int,
++    val clashPairs: Int,
++    val analyzedPairs: Int,
++    val totalPairs: Int,
++)
++
++/**
++ * Pure Kotlin harmonic (Camelot wheel), tempo (with half/double-time folding), and energy
++ * sequencing engine for Mix It playlists, modeled after Spotify Mix Smart Reorder.
++ */
++object MixItSmartReorder {
++
++    /** Evaluates how smoothly [outMeta] transitions into [inMeta]. */
++    fun pairMatch(outMeta: TrackMixMeta?, inMeta: TrackMixMeta?): PairMatch {
++        val outBpm = outMeta?.reliableBpm
++        val inBpm = inMeta?.reliableBpm
++        val outKey = outMeta?.reliableKey
++        val inKey = inMeta?.reliableKey
++        val outCamelot = Harmony.camelotCode(outKey)
++        val inCamelot = Harmony.camelotCode(inKey)
++        val camDist = Harmony.camelotDistance(outKey, inKey)
++
++        var bpmPercent: Float? = null
++        var bpmDiff: Int? = null
++        var halfDouble = false
++        if (outBpm != null && inBpm != null) {
++            val candidates = listOf(
++                Triple(inBpm - outBpm, abs(inBpm - outBpm).toFloat() / outBpm, false),
++                Triple(inBpm * 2 - outBpm, abs(inBpm * 2 - outBpm).toFloat() / outBpm, true),
++                Triple(inBpm - outBpm * 2, abs(inBpm - outBpm * 2).toFloat() / (outBpm * 2), true),
++            )
++            val best = candidates.minBy { it.second }
++            bpmDiff = best.first
++            bpmPercent = best.second * 100f
++            halfDouble = best.third && best.second <= 0.10f
++        }
++
++        if (bpmPercent == null && camDist == null) {
++            return PairMatch(PairCompatibility.UNKNOWN, 0, null, null, false, null, outCamelot, inCamelot)
++        }
++
++        val bpmScore = bpmPercent?.let { pct ->
++            val effective = if (halfDouble) pct + 1.5f else pct
++            when {
++                effective <= 2f -> 100f
++                effective <= 4f -> 92f - (effective - 2f) * 3f
++                effective <= 8f -> 86f - (effective - 4f) * 6f
++                effective <= 14f -> 62f - (effective - 8f) * 6f
++                effective <= 25f -> 26f - (effective - 14f) * 1.8f
++                else -> 4f
++            }.coerceIn(0f, 100f)
++        }
++        val keyScore = camDist?.let { d ->
++            when (d) {
++                0 -> 100f
++                1 -> 92f
++                2 -> 68f
++                3 -> 42f
++                4 -> 24f
++                else -> 10f
++            }
++        }
++        val energyScore = if (outMeta != null && inMeta != null) {
++            val de = abs(outMeta.energy - inMeta.energy)
++            (100f - de * 110f).coerceIn(10f, 100f)
++        } else null
++
++        val combined = when {
++            bpmScore != null && keyScore != null && energyScore != null ->
++                bpmScore * 0.48f + keyScore * 0.37f + energyScore * 0.15f
++            bpmScore != null && keyScore != null ->
++                bpmScore * 0.56f + keyScore * 0.44f
++            bpmScore != null -> bpmScore
++            else -> keyScore!!
++        }.roundToInt().coerceIn(0, 100)
++
++        val compat = when {
++            (bpmPercent == null || bpmPercent <= 4.5f || halfDouble) && (camDist == null || camDist <= 1) && combined >= 84 ->
++                PairCompatibility.PERFECT
++            (bpmPercent == null || bpmPercent <= 8.5f || halfDouble) && (camDist == null || camDist <= 2) && combined >= 66 ->
++                PairCompatibility.GOOD
++            combined >= 44 -> PairCompatibility.FAIR
++            else -> PairCompatibility.CLASH
++        }
++
++        return PairMatch(
++            compatibility = compat,
++            score = combined,
++            bpmDiff = bpmDiff,
++            bpmPercent = bpmPercent,
++            halfDoubleMatch = halfDouble,
++            camelotDistance = camDist,
++            outCamelot = outCamelot,
++            inCamelot = inCamelot,
++        )
++    }
++
++    /** Transition cost (lower is smoother) used by Smart Reorder optimization. */
++    fun transitionCost(outMeta: TrackMixMeta?, inMeta: TrackMixMeta?): Double {
++        val match = pairMatch(outMeta, inMeta)
++        if (match.compatibility == PairCompatibility.UNKNOWN) return 75.0
++        var cost = (100 - match.score).toDouble()
++        val pct = match.bpmPercent
++        if (pct != null && pct > 10f && !match.halfDoubleMatch) {
++            cost += (pct - 10f) * 2.2
++        }
++        val cam = match.camelotDistance
++        if (cam != null && cam >= 4) {
++            cost += (cam - 3) * 8.0
++        }
++        return cost
++    }
++
++    /** Reorders [tracks] according to [mode]; unanalyzed tracks stay in their original relative order at the end. */
++    fun reorder(
++        tracks: List<TrackReorderInput>,
++        mode: SmartReorderMode,
++        anchorFirst: Boolean = false,
++    ): List<TrackReorderInput> {
++        if (tracks.size <= 2) return tracks
++
++        val anchoredHead = if (anchorFirst) listOf(tracks.first()) else emptyList()
++        val pool = if (anchorFirst) tracks.drop(1) else tracks
++        val analyzed = pool.filter { it.meta?.isAnalyzed == true }
++        val unanalyzed = pool.filter { it.meta?.isAnalyzed != true }
++        if (analyzed.isEmpty()) return tracks
++
++        val orderedAnalyzed = when (mode) {
++            SmartReorderMode.SMART_FLOW -> optimizeSmartFlow(analyzed, anchoredHead.firstOrNull())
++            SmartReorderMode.BPM_ASCENDING -> sortByBpm(analyzed, ascending = true, anchoredHead.firstOrNull())
++            SmartReorderMode.BPM_DESCENDING -> sortByBpm(analyzed, ascending = false, anchoredHead.firstOrNull())
++            SmartReorderMode.HARMONIC_WHEEL -> sortByHarmonicWheel(analyzed, anchoredHead.firstOrNull())
++            SmartReorderMode.ENERGY_ARC -> sortByEnergyArc(analyzed, anchoredHead.firstOrNull())
++        }
++        return anchoredHead + orderedAnalyzed + unanalyzed
++    }
++
++    fun evaluateOrder(tracks: List<TrackReorderInput>): ReorderReport {
++        if (tracks.size < 2) return ReorderReport(0, 0, 0, 0, 0)
++        var scoreSum = 0
++        var perfect = 0
++        var clash = 0
++        var analyzedPairs = 0
++        val totalPairs = tracks.size - 1
++        for (i in 0 until totalPairs) {
++            val match = pairMatch(tracks[i].meta, tracks[i + 1].meta)
++            if (match.compatibility != PairCompatibility.UNKNOWN) {
++                analyzedPairs++
++                scoreSum += match.score
++                if (match.compatibility == PairCompatibility.PERFECT) perfect++
++                if (match.compatibility == PairCompatibility.CLASH) clash++
++            }
++        }
++        val avg = if (analyzedPairs > 0) (scoreSum.toFloat() / analyzedPairs).roundToInt() else 0
++        return ReorderReport(avg, perfect, clash, analyzedPairs, totalPairs)
++    }
++
++    /** Creates a Crossmix-informed starting transition for a consecutive pair using MixItPlanner. */
++    fun buildAutoTransition(
++        playlistId: String,
++        fromSongId: String,
++        outDurationMs: Long,
++        outAnalysis: TrackAnalysis?,
++        toSongId: String,
++        inDurationMs: Long,
++        inAnalysis: TrackAnalysis?,
++    ): PlaylistTransition = MixItPlanner.defaultDraft(
++        playlistId = playlistId,
++        fromSongId = fromSongId,
++        toSongId = toSongId,
++        outDurationMs = outDurationMs,
++        inDurationMs = inDurationMs,
++        outAnalysis = outAnalysis,
++        inAnalysis = inAnalysis,
++    )
++
++    private fun optimizeSmartFlow(
++        items: List<TrackReorderInput>,
++        anchor: TrackReorderInput?,
++    ): List<TrackReorderInput> {
++        val n = items.size
++        if (n <= 1) return items
++
++        // Multi-start greedy nearest-neighbor, capped so even 500-song playlists stay instant
++        val candidateStarts = if (anchor != null) {
++            listOf(-1)
++        } else {
++            val step = (n / MaxStarts).coerceAtLeast(1)
++            (0 until n step step).toList()
++        }
++
++        var bestOrder: List<TrackReorderInput> = items
++        var bestCost = Double.MAX_VALUE
++
++        for (start in candidateStarts) {
++            val used = BooleanArray(n)
++            val order = ArrayList<TrackReorderInput>(n)
++            var currentMeta: TrackMixMeta? = if (start == -1) {
++                anchor?.meta
++            } else {
++                used[start] = true
++                order.add(items[start])
++                items[start].meta
++            }
++
++            while (order.size < n) {
++                var nextIdx = -1
++                var nextCost = Double.MAX_VALUE
++                for (j in 0 until n) {
++                    if (used[j]) continue
++                    val c = if (currentMeta == null) 0.0 else transitionCost(currentMeta, items[j].meta)
++                    if (c < nextCost) {
++                        nextCost = c
++                        nextIdx = j
++                    }
++                }
++                used[nextIdx] = true
++                order.add(items[nextIdx])
++                currentMeta = items[nextIdx].meta
++            }
++
++            val cost = pathCost(anchor, order)
++            if (cost < bestCost) {
++                bestCost = cost
++                bestOrder = order
++            }
++        }
++
++        // 2-opt segment reversal refinement removes awkward cross-jumps
++        val refined = bestOrder.toMutableList()
++        if (refined.size in 3..MaxTwoOptSize) {
++            var improved = true
++            var passes = 0
++            while (improved && passes < MaxTwoOptPasses) {
++                improved = false
++                passes++
++                for (i in 0 until refined.size - 1) {
++                    for (j in i + 1 until refined.size) {
++                        val before = edgeCost(if (i == 0) anchor else refined[i - 1], refined[i]) +
++                            if (j + 1 < refined.size) edgeCost(refined[j], refined[j + 1]) else 0.0
++                        val after = edgeCost(if (i == 0) anchor else refined[i - 1], refined[j]) +
++                            if (j + 1 < refined.size) edgeCost(refined[i], refined[j + 1]) else 0.0
++                        // Only reverse when internal asymmetry also stays equal or improves
++                        if (after + 1e-6 < before) {
++                            reverseRange(refined, i, j)
++                            improved = true
++                        }
++                    }
++                }
++            }
++        }
++        return refined
++    }
++
++    private fun sortByBpm(
++        items: List<TrackReorderInput>,
++        ascending: Boolean,
++        anchor: TrackReorderInput?,
++    ): List<TrackReorderInput> {
++        val withBpm = items.filter { it.meta?.reliableBpm != null }
++        val withoutBpm = items.filter { it.meta?.reliableBpm == null }
++        val sorted = withBpm.sortedWith(
++            compareBy<TrackReorderInput>(
++                {
++                    val bpm = it.meta!!.reliableBpm!!
++                    if (ascending) bpm else -bpm
++                },
++                { Harmony.camelotWheelOrder(it.meta?.reliableKey) ?: 99 },
++                { if (ascending) it.meta?.energy ?: 0.5f else -(it.meta?.energy ?: 0.5f) },
++            ),
++        )
++        // Smooth out ties within the same 2 BPM band using Camelot compatibility
++        val smoothed = refineLocalBands(sorted, anchor, bandSize = 4)
++        return smoothed + withoutBpm
++    }
++
++    private fun sortByHarmonicWheel(
++        items: List<TrackReorderInput>,
++        anchor: TrackReorderInput?,
++    ): List<TrackReorderInput> {
++        val withKey = items.filter { Harmony.camelotWheelOrder(it.meta?.reliableKey) != null }
++        val withoutKey = items.filter { Harmony.camelotWheelOrder(it.meta?.reliableKey) == null }
++        val anchorOrder = Harmony.camelotWheelOrder(anchor?.meta?.reliableKey) ?: 0
++        val sorted = withKey.sortedWith(
++            compareBy<TrackReorderInput>(
++                {
++                    val pos = Harmony.camelotWheelOrder(it.meta?.reliableKey)!!
++                    (pos - anchorOrder + 24) % 24
++                },
++                { it.meta?.reliableBpm ?: 120 },
++            ),
++        )
++        return sorted + withoutKey
++    }
++
++    private fun sortByEnergyArc(
++        items: List<TrackReorderInput>,
++        anchor: TrackReorderInput?,
++    ): List<TrackReorderInput> {
++        val n = items.size
++        if (n <= 2) return items
++        val remaining = items.toMutableList()
++        val energies = remaining.map { it.meta?.energy ?: 0.5f }.sorted()
++        val minE = energies.first()
++        val maxE = energies.last()
++        val span = (maxE - minE).coerceAtLeast(0.05f)
++
++        val result = ArrayList<TrackReorderInput>(n)
++        var prev = anchor
++        for (slot in 0 until n) {
++            val t = if (n == 1) 0.5f else slot.toFloat() / (n - 1)
++            // Warm-up (0..0.45), peak (0.45..0.68), smooth cool-down (0.68..1.0)
++            val targetNorm = when {
++                t < 0.45f -> 0.15f + (t / 0.45f) * 0.80f
++                t < 0.68f -> 0.95f + min(0.05f, (t - 0.45f) * 0.22f)
++                else -> 1.0f - ((t - 0.68f) / 0.32f) * 0.72f
++            }.coerceIn(0f, 1f)
++            val targetEnergy = minE + targetNorm * span
++
++            var bestIdx = 0
++            var bestScore = Double.MAX_VALUE
++            for (i in remaining.indices) {
++                val cand = remaining[i]
++                val energyDiff = abs((cand.meta?.energy ?: 0.5f) - targetEnergy) / span
++                val trans = if (prev == null) 0.0 else transitionCost(prev.meta, cand.meta) / 100.0
++                val score = energyDiff * 0.58 + trans * 0.42
++                if (score < bestScore) {
++                    bestScore = score
++                    bestIdx = i
++                }
++            }
++            val picked = remaining.removeAt(bestIdx)
++            result.add(picked)
++            prev = picked
++        }
++        return result
++    }
++
++    private fun refineLocalBands(
++        sorted: List<TrackReorderInput>,
++        anchor: TrackReorderInput?,
++        bandSize: Int,
++    ): List<TrackReorderInput> {
++        if (sorted.size <= 2) return sorted
++        val out = sorted.toMutableList()
++        var i = 0
++        while (i < out.size) {
++            val baseBpm = out[i].meta?.reliableBpm ?: break
++            var end = i + 1
++            while (end < out.size && end - i < bandSize) {
++                val bpm = out[end].meta?.reliableBpm ?: break
++                if (abs(bpm - baseBpm) > 2) break
++                end++
++            }
++            if (end - i >= 2) {
++                val prev = if (i == 0) anchor else out[i - 1]
++                if (prev != null) {
++                    val sub = out.subList(i, end).sortedBy { transitionCost(prev.meta, it.meta) }
++                    for (k in sub.indices) out[i + k] = sub[k]
++                }
++            }
++            i = end
++        }
++        return out
++    }
++
++    private fun edgeCost(a: TrackReorderInput?, b: TrackReorderInput): Double =
++        if (a == null) 0.0 else transitionCost(a.meta, b.meta)
++
++    private fun pathCost(anchor: TrackReorderInput?, order: List<TrackReorderInput>): Double {
++        var total = 0.0
++        var prev = anchor
++        for (item in order) {
++            if (prev != null) total += transitionCost(prev.meta, item.meta)
++            prev = item
++        }
++        return total
++    }
++
++    private fun reverseRange(list: MutableList<TrackReorderInput>, from: Int, to: Int) {
++        var l = from
++        var r = to
++        while (l < r) {
++            val tmp = list[l]
++            list[l] = list[r]
++            list[r] = tmp
++            l++
++            r--
++        }
++    }
++
++    private const val MaxStarts = 20
++    private const val MaxTwoOptSize = 180
++    private const val MaxTwoOptPasses = 8
++}
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItSmartMixSheet.kt b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItSmartMixSheet.kt
+new file mode 100644
+index 0000000..f4142be
+--- /dev/null
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/mixit/MixItSmartMixSheet.kt
+@@ -0,0 +1,489 @@
++// MixItSmartMixSheet.kt
++
++package com.mochyy.mochymusic.ui.mixit
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.Icon
++import androidx.compose.material3.LinearProgressIndicator
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.res.painterResource
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.font.FontFamily
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import com.mochyy.mochymusic.R
++import com.mochyy.mochymusic.constants.CrossmixEngineKey
++import com.mochyy.mochymusic.crossmix.TrackMixMeta
++import com.mochyy.mochymusic.db.entities.PlaylistSong
++import com.mochyy.mochymusic.mixit.MixItSmartReorder
++import com.mochyy.mochymusic.mixit.ReorderReport
++import com.mochyy.mochymusic.mixit.SmartReorderMode
++import com.mochyy.mochymusic.mixit.TrackReorderInput
++import com.mochyy.mochymusic.ui.component.AppSwitch
++import com.mochyy.mochymusic.ui.component.CrossmixEngineIcon
++import com.mochyy.mochymusic.ui.component.PopupSheetHandle
++import com.mochyy.mochymusic.ui.component.PopupSheetState
++import com.mochyy.mochymusic.ui.component.indexOfEngine
++import com.mochyy.mochymusic.ui.component.rememberCrossmixEngines
++import com.mochyy.mochymusic.ui.theme.CircleShape
++import com.mochyy.mochymusic.ui.theme.InterFontFamily
++import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
++import com.mochyy.mochymusic.utils.rememberPreference
++
++internal data class PlaylistAnalysisProgress(
++    val running: Boolean = false,
++    val done: Int = 0,
++    val total: Int = 0,
++)
++
++/**
++ * Spotify-style Smart Reorder & batch BPM/key analyzer sheet for Mix It playlists.
++ * Uses the user's selected Crossmix engine (Mochy built-in or an official pack such as Deep Mix).
++ */
++internal fun PopupSheetState.showMixItSmartMixSheet(
++    songs: List<PlaylistSong>,
++    editable: Boolean,
++    analysisProgress: () -> PlaylistAnalysisProgress,
++    metaLookup: (String) -> TrackMixMeta?,
++    analysisRevision: () -> Int,
++    onStartAnalysis: (engineName: String) -> Unit,
++    onCancelAnalysis: () -> Unit,
++    onApplyReorder: (ordered: List<PlaylistSong>, autoBuildTransitions: Boolean, avgMatchScore: Int) -> Unit,
++) {
++    var mode by mutableStateOf(SmartReorderMode.SMART_FLOW)
++    var anchorFirst by mutableStateOf(false)
++    var autoTransitions by mutableStateOf(true)
++    var handle: PopupSheetHandle? = null
++
++    handle = showWithHandle(
++        surface = MixItColors.SheetSurface,
++        buttonBar = {
++            val revision = analysisRevision()
++            val inputs = remember(songs, revision) {
++                songs.map { TrackReorderInput(it.song.id, metaLookup(it.song.id)) }
++            }
++            val analyzedCount = remember(inputs) { inputs.count { it.meta?.isAnalyzed == true } }
++            val reorderedInputs = remember(inputs, mode, anchorFirst) {
++                MixItSmartReorder.reorder(inputs, mode, anchorFirst)
++            }
++            val afterReport = remember(reorderedInputs) { MixItSmartReorder.evaluateOrder(reorderedInputs) }
++            val canApply = editable && analyzedCount >= 2 && songs.size >= 2
++
++            MixItGoldActionButton(
++                text = if (!editable) {
++                    stringResource(R.string.mixit_smart_readonly)
++                } else {
++                    stringResource(R.string.mixit_smart_apply)
++                },
++                enabled = canApply,
++                onClick = {
++                    val queueById = LinkedHashMap<String, ArrayDeque<PlaylistSong>>()
++                    songs.forEach { ps ->
++                        queueById.getOrPut(ps.song.id) { ArrayDeque() }.addLast(ps)
++                    }
++                    val orderedSongs = reorderedInputs.mapNotNull { queueById[it.id]?.removeFirstOrNull() }
++                    if (orderedSongs.size == songs.size) {
++                        onApplyReorder(orderedSongs, autoTransitions, afterReport.avgScore)
++                        handle?.dismiss()
++                    }
++                },
++            )
++        },
++    ) {
++        val engines = rememberCrossmixEngines()
++        val (engineId, onEngineIdChange) = rememberPreference(CrossmixEngineKey, defaultValue = "")
++        val activeEngine = engines[engines.indexOfEngine(engineId)]
++        val progress = analysisProgress()
++        val revision = analysisRevision()
++
++        val inputs = remember(songs, revision, engineId) {
++            songs.map { TrackReorderInput(it.song.id, metaLookup(it.song.id)) }
++        }
++        val analyzedCount = remember(inputs) { inputs.count { it.meta?.isAnalyzed == true } }
++        val remainingCount = (songs.size - analyzedCount).coerceAtLeast(0)
++        val beforeReport = remember(inputs) { MixItSmartReorder.evaluateOrder(inputs) }
++        val previewOrder = remember(inputs, mode, anchorFirst) {
++            MixItSmartReorder.reorder(inputs, mode, anchorFirst)
++        }
++        val afterReport = remember(previewOrder) { MixItSmartReorder.evaluateOrder(previewOrder) }
++
++        Column(
++            modifier = Modifier
++                .fillMaxWidth()
++                .verticalScroll(rememberScrollState())
++                .padding(bottom = 12.dp),
++        ) {
++            Row(verticalAlignment = Alignment.CenterVertically) {
++                Icon(
++                    painter = painterResource(R.drawable.sparks),
++                    contentDescription = null,
++                    tint = MixItColors.Gold,
++                    modifier = Modifier.size(22.dp),
++                )
++                Spacer(Modifier.width(8.dp))
++                Text(
++                    text = stringResource(R.string.mixit_smart_title),
++                    fontFamily = InterFontFamily,
++                    fontWeight = FontWeight.Bold,
++                    fontSize = 22.sp,
++                    color = Color.White,
++                )
++            }
++            Spacer(Modifier.height(4.dp))
++            Text(
++                text = stringResource(R.string.mixit_smart_subtitle),
++                fontFamily = InterFontFamily,
++                fontSize = 12.5.sp,
++                color = MixItColors.TextSecondary,
++            )
++
++            Spacer(Modifier.height(16.dp))
++            SmartSectionLabel(stringResource(R.string.mixit_smart_engine_heading))
++            Spacer(Modifier.height(8.dp))
++            Row(
++                verticalAlignment = Alignment.CenterVertically,
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .clip(RoundedCornerShape(14.dp))
++                    .background(MixItColors.CardSurface)
++                    .border(1.dp, MixItColors.Hairline, RoundedCornerShape(14.dp))
++                    .clickable(enabled = engines.size > 1 && !progress.running) {
++                        this@showMixItSmartMixSheet.showMixItEnginePicker(engines, engineId, onSelect = onEngineIdChange)
++                    }
++                    .padding(horizontal = 14.dp, vertical = 12.dp),
++            ) {
++                CrossmixEngineIcon(activeEngine, 28.dp)
++                Spacer(Modifier.width(12.dp))
++                Column(modifier = Modifier.weight(1f)) {
++                    Text(
++                        text = activeEngine.name,
++                        fontFamily = InterFontFamily,
++                        fontWeight = FontWeight.SemiBold,
++                        fontSize = 14.5.sp,
++                        color = Color.White,
++                        maxLines = 1,
++                        overflow = TextOverflow.Ellipsis,
++                    )
++                    Text(
++                        text = stringResource(R.string.mixit_smart_engine_hint),
++                        fontFamily = InterFontFamily,
++                        fontSize = 11.sp,
++                        color = MixItColors.TextSecondary,
++                        maxLines = 2,
++                    )
++                }
++                if (engines.size > 1) {
++                    Icon(
++                        painter = painterResource(R.drawable.tune),
++                        contentDescription = stringResource(R.string.crossmix_engine_choose),
++                        tint = MixItColors.GoldBright,
++                        modifier = Modifier.size(18.dp),
++                    )
++                }
++            }
++
++            Spacer(Modifier.height(16.dp))
++            SmartSectionLabel(stringResource(R.string.mixit_smart_analysis_heading))
++            Spacer(Modifier.height(8.dp))
++            Column(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .clip(RoundedCornerShape(14.dp))
++                    .background(MixItColors.CardSurface)
++                    .border(1.dp, MixItColors.Hairline, RoundedCornerShape(14.dp))
++                    .padding(14.dp),
++            ) {
++                Text(
++                    text = if (progress.running) {
++                        stringResource(R.string.mixit_smart_analyzing_progress, progress.done, progress.total)
++                    } else {
++                        stringResource(R.string.mixit_smart_analysis_status, analyzedCount, songs.size)
++                    },
++                    fontFamily = InterFontFamily,
++                    fontWeight = FontWeight.SemiBold,
++                    fontSize = 13.5.sp,
++                    color = Color.White,
++                )
++                Spacer(Modifier.height(8.dp))
++                val fraction = when {
++                    progress.running && progress.total > 0 -> progress.done.toFloat() / progress.total
++                    songs.isNotEmpty() -> analyzedCount.toFloat() / songs.size
++                    else -> 0f
++                }.coerceIn(0f, 1f)
++                LinearProgressIndicator(
++                    progress = { fraction },
++                    color = MixItColors.Gold,
++                    trackColor = Color.White.copy(alpha = 0.12f),
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .height(6.dp)
++                        .clip(CircleShape),
++                )
++                Spacer(Modifier.height(10.dp))
++                Row(
++                    horizontalArrangement = Arrangement.spacedBy(8.dp),
++                    modifier = Modifier.fillMaxWidth(),
++                ) {
++                    if (progress.running) {
++                        Box(
++                            contentAlignment = Alignment.Center,
++                            modifier = Modifier
++                                .fillMaxWidth()
++                                .clip(CircleShape)
++                                .background(Color.White.copy(alpha = 0.10f))
++                                .clickable(onClick = onCancelAnalysis)
++                                .padding(vertical = 9.dp),
++                        ) {
++                            Text(
++                                text = stringResource(R.string.mixit_smart_cancel),
++                                fontFamily = InterFontFamily,
++                                fontWeight = FontWeight.SemiBold,
++                                fontSize = 13.sp,
++                                color = Color.White,
++                            )
++                        }
++                    } else {
++                        Box(
++                            contentAlignment = Alignment.Center,
++                            modifier = Modifier
++                                .fillMaxWidth()
++                                .clip(CircleShape)
++                                .background(if (remainingCount > 0) MixItColors.GoldSoft else Color(0xFF39D98A).copy(alpha = 0.14f))
++                                .border(
++                                    1.dp,
++                                    if (remainingCount > 0) MixItColors.Gold.copy(alpha = 0.55f) else Color(0xFF39D98A).copy(alpha = 0.45f),
++                                    CircleShape,
++                                )
++                                .clickable(enabled = remainingCount > 0) { onStartAnalysis(activeEngine.name) }
++                                .padding(vertical = 9.dp),
++                        ) {
++                            Text(
++                                text = if (remainingCount > 0) {
++                                    stringResource(R.string.mixit_smart_analyze_all, remainingCount)
++                                } else {
++                                    stringResource(R.string.mixit_smart_analyze_done)
++                                },
++                                fontFamily = InterFontFamily,
++                                fontWeight = FontWeight.SemiBold,
++                                fontSize = 13.sp,
++                                color = if (remainingCount > 0) MixItColors.GoldBright else Color(0xFF39D98A),
++                            )
++                        }
++                    }
++                }
++            }
++
++            Spacer(Modifier.height(16.dp))
++            SmartSectionLabel(stringResource(R.string.mixit_smart_order_heading))
++            Spacer(Modifier.height(8.dp))
++            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                SmartReorderMode.entries.forEach { option ->
++                    val selected = mode == option
++                    Row(
++                        verticalAlignment = Alignment.CenterVertically,
++                        modifier = Modifier
++                            .fillMaxWidth()
++                            .clip(RoundedCornerShape(14.dp))
++                            .background(if (selected) MixItColors.GoldSoft else MixItColors.CardSurface)
++                            .border(
++                                width = if (selected) 1.5.dp else 1.dp,
++                                color = if (selected) MixItColors.Gold else Color.White.copy(alpha = 0.06f),
++                                shape = RoundedCornerShape(14.dp),
++                            )
++                            .clickable { mode = option }
++                            .padding(horizontal = 14.dp, vertical = 11.dp),
++                    ) {
++                        Column(modifier = Modifier.weight(1f)) {
++                            Text(
++                                text = stringResource(option.labelRes),
++                                fontFamily = InterFontFamily,
++                                fontWeight = FontWeight.SemiBold,
++                                fontSize = 14.sp,
++                                color = if (selected) MixItColors.GoldBright else Color.White,
++                            )
++                            Text(
++                                text = stringResource(option.subtitleRes),
++                                fontFamily = InterFontFamily,
++                                fontSize = 11.5.sp,
++                                color = MixItColors.TextSecondary,
++                            )
++                        }
++                        if (selected) {
++                            Icon(
++                                painter = painterResource(R.drawable.check),
++                                contentDescription = null,
++                                tint = MixItColors.Gold,
++                                modifier = Modifier.size(18.dp),
++                            )
++                        }
++                    }
++                }
++            }
++
++            Spacer(Modifier.height(14.dp))
++            Column(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .clip(RoundedCornerShape(14.dp))
++                    .background(MixItColors.CardSurface)
++                    .padding(horizontal = 14.dp, vertical = 8.dp),
++            ) {
++                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
++                    Text(
++                        text = stringResource(R.string.mixit_smart_anchor_first),
++                        fontFamily = InterFontFamily,
++                        fontWeight = FontWeight.Medium,
++                        fontSize = 14.sp,
++                        color = Color.White,
++                        modifier = Modifier.weight(1f),
++                    )
++                    AppSwitch(checked = anchorFirst, onCheckedChange = { anchorFirst = it })
++                }
++                Box(
++                    Modifier
++                        .fillMaxWidth()
++                        .padding(vertical = 4.dp)
++                        .height(1.dp)
++                        .background(MixItColors.Hairline),
++                )
++                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
++                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
++                        Text(
++                            text = stringResource(R.string.mixit_smart_auto_transitions),
++                            fontFamily = InterFontFamily,
++                            fontWeight = FontWeight.Medium,
++                            fontSize = 14.sp,
++                            color = Color.White,
++                        )
++                        Text(
++                            text = stringResource(R.string.mixit_smart_auto_transitions_sub),
++                            fontFamily = InterFontFamily,
++                            fontSize = 11.sp,
++                            color = MixItColors.TextSecondary,
++                        )
++                    }
++                    AppSwitch(checked = autoTransitions, onCheckedChange = { autoTransitions = it })
++                }
++            }
++
++            Spacer(Modifier.height(16.dp))
++            SmartSectionLabel(stringResource(R.string.mixit_smart_preview_heading))
++            Spacer(Modifier.height(8.dp))
++            if (analyzedCount < 2) {
++                Text(
++                    text = stringResource(R.string.mixit_smart_preview_need_analysis),
++                    fontFamily = InterFontFamily,
++                    fontSize = 12.5.sp,
++                    color = MixItColors.TextSecondary,
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .clip(RoundedCornerShape(14.dp))
++                        .background(MixItColors.CardSurface)
++                        .padding(14.dp),
++                )
++            } else {
++                Row(
++                    horizontalArrangement = Arrangement.spacedBy(8.dp),
++                    modifier = Modifier.fillMaxWidth(),
++                ) {
++                    FlowPreviewCard(
++                        title = stringResource(R.string.mixit_smart_preview_before),
++                        report = beforeReport,
++                        highlight = false,
++                        modifier = Modifier.weight(1f),
++                    )
++                    FlowPreviewCard(
++                        title = stringResource(R.string.mixit_smart_preview_after),
++                        report = afterReport,
++                        highlight = true,
++                        modifier = Modifier.weight(1f),
++                    )
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun FlowPreviewCard(
++    title: String,
++    report: ReorderReport,
++    highlight: Boolean,
++    modifier: Modifier = Modifier,
++) {
++    val clashesText = if (report.clashPairs == 1) {
++        stringResource(R.string.mixit_smart_preview_clashes, report.clashPairs)
++    } else {
++        stringResource(R.string.mixit_smart_preview_clashes_plural, report.clashPairs)
++    }
++    Column(
++        modifier = modifier
++            .clip(RoundedCornerShape(14.dp))
++            .background(if (highlight) MixItColors.GoldSoft else MixItColors.CardSurface)
++            .border(
++                1.dp,
++                if (highlight) MixItColors.Gold.copy(alpha = 0.55f) else MixItColors.Hairline,
++                RoundedCornerShape(14.dp),
++            )
++            .padding(12.dp),
++    ) {
++        Text(
++            text = title,
++            fontFamily = InterFontFamily,
++            fontSize = 11.sp,
++            color = if (highlight) MixItColors.GoldBright else MixItColors.TextSecondary,
++        )
++        Spacer(Modifier.height(2.dp))
++        Text(
++            text = stringResource(R.string.mixit_smart_preview_score, report.avgScore),
++            fontFamily = FontFamily.Monospace,
++            fontWeight = FontWeight.Bold,
++            fontSize = 16.sp,
++            color = if (highlight) MixItColors.GoldBright else Color.White,
++        )
++        Text(
++            text = clashesText,
++            fontFamily = InterFontFamily,
++            fontSize = 11.5.sp,
++            color = if (report.clashPairs > 0) Color(0xFFFF8891) else Color(0xFF39D98A),
++        )
++    }
++}
++
++@Composable
++private fun SmartSectionLabel(text: String) {
++    Text(
++        text = text.uppercase(),
++        fontFamily = InterFontFamily,
++        fontWeight = FontWeight.Bold,
++        fontSize = 11.sp,
++        letterSpacing = 0.8.sp,
++        color = MixItColors.TextSecondary,
++        modifier = Modifier.padding(start = 2.dp),
++    )
++}
+diff --git a/app/src/test/kotlin/com/mochyy/mochymusic/mixit/MixItSmartReorderTest.kt b/app/src/test/kotlin/com/mochyy/mochymusic/mixit/MixItSmartReorderTest.kt
+new file mode 100644
+index 0000000..2c0d757
+--- /dev/null
++++ b/app/src/test/kotlin/com/mochyy/mochymusic/mixit/MixItSmartReorderTest.kt
+@@ -0,0 +1,140 @@
++// MixItSmartReorderTest.kt
++
++package com.mochyy.mochymusic.mixit
++
++import com.mochyy.mochymusic.crossmix.Harmony
++import com.mochyy.mochymusic.crossmix.TrackMixMeta
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class MixItSmartReorderTest {
++
++    private fun meta(
++        bpm: Int?,
++        key: String?,
++        energy: Float = 0.5f,
++        bpmConf: Float = 0.9f,
++        keyConf: Float = 0.8f,
++    ) = TrackMixMeta(
++        bpm = bpm,
++        bpmConfidence = bpmConf,
++        key = key,
++        keyConfidence = keyConf,
++        energy = energy,
++        danceability = 0.7f,
++        complete = true,
++    )
++
++    @Test
++    fun `camelot wheel codes match standard DJ mapping for all 24 keys`() {
++        val expected = mapOf(
++            "G# minor" to "1A", "B major" to "1B",
++            "D# minor" to "2A", "F# major" to "2B",
++            "A# minor" to "3A", "C# major" to "3B",
++            "F minor" to "4A", "G# major" to "4B",
++            "C minor" to "5A", "D# major" to "5B",
++            "G minor" to "6A", "A# major" to "6B",
++            "D minor" to "7A", "F major" to "7B",
++            "A minor" to "8A", "C major" to "8B",
++            "E minor" to "9A", "G major" to "9B",
++            "B minor" to "10A", "D major" to "10B",
++            "F# minor" to "11A", "A major" to "11B",
++            "C# minor" to "12A", "E major" to "12B",
++        )
++        expected.forEach { (key, code) ->
++            assertEquals("Wrong Camelot code for $key", code, Harmony.camelotCode(key))
++        }
++    }
++
++    @Test
++    fun `pairMatch identifies harmonic match, half-double tempo, and clash`() {
++        val perfect = MixItSmartReorder.pairMatch(
++            meta(124, "A minor"),
++            meta(126, "E minor"), // 8A -> 9A, +1.6%
++        )
++        assertEquals(PairCompatibility.PERFECT, perfect.compatibility)
++        assertEquals("8A", perfect.outCamelot)
++        assertEquals("9A", perfect.inCamelot)
++        assertEquals(2, perfect.bpmDiff)
++
++        val relative = MixItSmartReorder.pairMatch(
++            meta(120, "A minor"),
++            meta(120, "C major"), // 8A -> 8B
++        )
++        assertEquals(PairCompatibility.PERFECT, relative.compatibility)
++        assertEquals(1, relative.camelotDistance)
++
++        val halfDouble = MixItSmartReorder.pairMatch(
++            meta(85, "D minor"),
++            meta(170, "D minor"),
++        )
++        assertTrue(halfDouble.halfDoubleMatch)
++        assertEquals(PairCompatibility.PERFECT, halfDouble.compatibility)
++
++        val clash = MixItSmartReorder.pairMatch(
++            meta(82, "C major"),
++            meta(138, "F# minor"), // huge tempo jump + tritone-far Camelot
++        )
++        assertEquals(PairCompatibility.CLASH, clash.compatibility)
++    }
++
++    @Test
++    fun `smart flow reorder substantially improves average match score and reduces clashes`() {
++        val tracks = listOf(
++            TrackReorderInput("a", meta(128, "E minor", 0.9f)),
++            TrackReorderInput("b", meta(86, "D minor", 0.3f)),
++            TrackReorderInput("c", meta(126, "A minor", 0.85f)),
++            TrackReorderInput("d", meta(88, "G minor", 0.35f)),
++            TrackReorderInput("e", meta(124, "C major", 0.8f)),
++            TrackReorderInput("f", meta(90, "C minor", 0.4f)),
++        )
++        val before = MixItSmartReorder.evaluateOrder(tracks)
++        val reordered = MixItSmartReorder.reorder(tracks, SmartReorderMode.SMART_FLOW)
++        val after = MixItSmartReorder.evaluateOrder(reordered)
++
++        assertEquals(tracks.map { it.id }.toSet(), reordered.map { it.id }.toSet())
++        assertTrue("Expected after (${after.avgScore}) > before (${before.avgScore})", after.avgScore > before.avgScore)
++        assertTrue("Expected fewer clashes (${after.clashPairs} vs ${before.clashPairs})", after.clashPairs < before.clashPairs)
++    }
++
++    @Test
++    fun `bpm ascending, bpm descending, anchorFirst, and unanalyzed tail behave properly`() {
++        val tracks = listOf(
++            TrackReorderInput("first", meta(128, "A minor")),
++            TrackReorderInput("slow", meta(92, "C major")),
++            TrackReorderInput("unanalysed1", null),
++            TrackReorderInput("mid", meta(110, "G major")),
++            TrackReorderInput("fast", meta(140, "E minor")),
++            TrackReorderInput("unanalysed2", meta(null, null)),
++        )
++
++        val asc = MixItSmartReorder.reorder(tracks, SmartReorderMode.BPM_ASCENDING)
++        assertEquals(listOf("slow", "mid", "first", "fast", "unanalysed1", "unanalysed2"), asc.map { it.id })
++
++        val desc = MixItSmartReorder.reorder(tracks, SmartReorderMode.BPM_DESCENDING)
++        assertEquals(listOf("fast", "first", "mid", "slow", "unanalysed1", "unanalysed2"), desc.map { it.id })
++
++        val anchored = MixItSmartReorder.reorder(tracks, SmartReorderMode.BPM_ASCENDING, anchorFirst = true)
++        assertEquals("first", anchored.first().id)
++        assertEquals(listOf("unanalysed1", "unanalysed2"), anchored.takeLast(2).map { it.id })
++    }
++
++    @Test
++    fun `energy arc places lower energy before peak and winds down`() {
++        val tracks = listOf(
++            TrackReorderInput("p1", meta(128, "A minor", energy = 0.95f)),
++            TrackReorderInput("p2", meta(128, "E minor", energy = 0.90f)),
++            TrackReorderInput("w1", meta(120, "C major", energy = 0.20f)),
++            TrackReorderInput("w2", meta(122, "G major", energy = 0.45f)),
++            TrackReorderInput("c1", meta(118, "D minor", energy = 0.30f)),
++            TrackReorderInput("m1", meta(126, "A minor", energy = 0.75f)),
++        )
++        val arc = MixItSmartReorder.reorder(tracks, SmartReorderMode.ENERGY_ARC)
++        val firstE = arc.first().meta!!.energy
++        val peakE = arc.subList(2, 5).maxOf { it.meta!!.energy }
++        val lastE = arc.last().meta!!.energy
++        assertTrue("Expected peak ($peakE) higher than start ($firstE)", peakE > firstE)
++        assertTrue("Expected cool-down ($lastE) lower than peak ($peakE)", lastE < peakE)
++    }
++}
